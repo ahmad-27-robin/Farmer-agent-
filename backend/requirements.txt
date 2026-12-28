@@ -11,3 +11,6 @@ PyJWT
 openai
 openai-agents
 python-multipart
+httpx
+pytest
+pytest-asyncio
