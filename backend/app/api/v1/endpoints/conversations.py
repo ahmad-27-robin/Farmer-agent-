@@ -1,8 +1,13 @@
+import asyncio
+import json
 import uuid
+from contextlib import suppress
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, status
 from sqlalchemy.ext.asyncio import AsyncSession
+from starlette.responses import StreamingResponse
 
+from app.agent.runner import AgentUnavailableError, ensure_agent_configured
 from app.api.dependencies import get_auth_context
 from app.db.session import get_db_session
 from app.schemas.conversations import (
@@ -16,6 +21,7 @@ from app.services.auth import AuthContext
 from app.services.conversations import (
     ConversationServiceError,
     create_conversation,
+    get_conversation,
     list_conversations,
     list_messages,
     send_message,
@@ -79,3 +85,80 @@ async def post_message(
             conversation_id,
         )
     return turn.response
+
+
+@router.post("/{conversation_id}/messages/stream")
+async def post_message_stream(
+    conversation_id: uuid.UUID,
+    payload: ChatMessageRequest,
+    background_tasks: BackgroundTasks,
+    context: AuthContext = Depends(get_auth_context),
+    session: AsyncSession = Depends(get_db_session),
+) -> StreamingResponse:
+    try:
+        ensure_agent_configured()
+        await get_conversation(session, context, conversation_id)
+    except AgentUnavailableError as error:
+        raise HTTPException(status_code=503, detail=str(error)) from error
+    except ConversationServiceError as error:
+        _raise_service_error(error)
+
+    events: asyncio.Queue[dict[str, object] | None] = asyncio.Queue()
+
+    async def emit(event: dict[str, object]) -> None:
+        await events.put(event)
+
+    async def run_turn() -> None:
+        try:
+            turn = await send_message(
+                session,
+                context,
+                conversation_id,
+                payload,
+                progress_sink=emit,
+            )
+            if turn.review_due:
+                background_tasks.add_task(
+                    review_conversation_memory,
+                    context.tenant_id,
+                    context.user_id,
+                    conversation_id,
+                )
+            await events.put(
+                {"type": "final", "turn": turn.response.model_dump(mode="json")}
+            )
+        except ConversationServiceError as error:
+            await events.put(
+                {"type": "error", "status_code": error.status_code, "message": error.detail}
+            )
+        except Exception:
+            await events.put(
+                {
+                    "type": "error",
+                    "status_code": 500,
+                    "message": "The reply could not be completed. Please try again.",
+                }
+            )
+        finally:
+            await events.put(None)
+
+    async def stream_events():
+        task = asyncio.create_task(run_turn())
+        try:
+            while True:
+                event = await events.get()
+                if event is None:
+                    break
+                yield f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
+        finally:
+            if not task.done():
+                task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await task
+
+    return StreamingResponse(
+        stream_events(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        background=background_tasks,
+    )

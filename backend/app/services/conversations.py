@@ -1,14 +1,16 @@
 import logging
+import re
 import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.agent.memory_tools import FarmerAgentContext
+from app.agent.memory_tools import FarmerAgentContext, ProgressSink, WebCitation
 from app.agent.runner import AgentUnavailableError, ensure_agent_configured, run_farmer_agent
 from app.models.auth import UserProfile
-from app.models.messaging import Conversation, Message
+from app.models.messaging import Conversation, Message, MessageSource
 from app.repositories.conversations import ConversationRepository
 from app.schemas.conversations import (
     ChatMessageRequest,
@@ -16,6 +18,7 @@ from app.schemas.conversations import (
     ConversationCreate,
     ConversationResponse,
     MessageResponse,
+    SourceResponse,
 )
 from app.services.auth import AuthContext
 from app.services.memory import memory_file_store
@@ -23,6 +26,7 @@ from app.services.memory_sessions import memory_session_snapshots
 
 logger = logging.getLogger(__name__)
 MEMORY_REVIEW_EVERY_USER_TURNS = 4
+_CITATION_MARKER = re.compile(r"\[([SD]\d+)\]")
 
 
 class ConversationServiceError(Exception):
@@ -83,7 +87,58 @@ async def list_messages(
         conversation_id=conversation_id,
         limit=100,
     )
-    return [MessageResponse.model_validate(item) for item in messages]
+    return [
+        await _message_response(session, context.tenant_id, item)
+        for item in messages
+    ]
+
+
+async def _source_responses(
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    message_id: uuid.UUID,
+) -> list[SourceResponse]:
+    result = await session.scalars(
+        select(MessageSource)
+        .where(MessageSource.tenant_id == tenant_id, MessageSource.message_id == message_id)
+        .order_by(MessageSource.created_at.asc())
+    )
+    rows = list(result.all())
+    return [_citation_from_row(source, index) for index, source in enumerate(rows, start=1)]
+
+
+def _citation_from_row(source: MessageSource, index: int) -> SourceResponse:
+    metadata = source.source_metadata or {}
+    return SourceResponse(
+        citation_id=str(metadata.get("citation_id") or f"S{index}"),
+        title=source.title,
+        url=source.url,
+        excerpt=str(metadata.get("excerpt") or ""),
+        retrieved_at=source.retrieved_at,
+        published_date=metadata.get("published_date"),
+        provider=metadata.get("provider"),
+        source_type=source.source_type,
+        document_id=source.document_id,
+        page_number=source.page_number,
+    )
+
+
+async def _message_response(
+    session: AsyncSession,
+    tenant_id: uuid.UUID,
+    message: Message,
+) -> MessageResponse:
+    response = MessageResponse.model_validate(message)
+    return response.model_copy(
+        update={
+            "sources": await _source_responses(
+                session,
+                tenant_id=tenant_id,
+                message_id=message.id,
+            )
+        }
+    )
 
 
 def _make_agent_input(messages: list[Message]) -> str:
@@ -103,11 +158,20 @@ def _make_agent_input(messages: list[Message]) -> str:
     )
 
 
+def _remove_unknown_citations(answer: str, sources: list[WebCitation]) -> str:
+    known_ids = {source.citation_id for source in sources}
+    return _CITATION_MARKER.sub(
+        lambda match: match.group(0) if match.group(1) in known_ids else "",
+        answer,
+    )
+
+
 async def send_message(
     session: AsyncSession,
     context: AuthContext,
     conversation_id: uuid.UUID,
     payload: ChatMessageRequest,
+    progress_sink: ProgressSink | None = None,
 ) -> ChatTurnResult:
     try:
         ensure_agent_configured()
@@ -153,6 +217,8 @@ async def send_message(
         user_id=context.user_id,
         conversation_id=conversation.id,
         memory_store=memory_file_store,
+        preferred_language=language,
+        progress_sink=progress_sink,
     )
 
     try:
@@ -172,6 +238,8 @@ async def send_message(
             502, "The assistant could not complete this reply. Your message is saved; please try again."
         ) from error
 
+    answer = _remove_unknown_citations(answer, tool_context.sources)
+
     assistant_message = Message(
         tenant_id=context.tenant_id,
         conversation_id=conversation.id,
@@ -182,6 +250,28 @@ async def send_message(
     )
     session.add(assistant_message)
     conversation.updated_at = datetime.now(UTC)
+    await session.flush()
+    for source in tool_context.sources:
+        if not isinstance(source, WebCitation):
+            continue
+        session.add(
+            MessageSource(
+                tenant_id=context.tenant_id,
+                message_id=assistant_message.id,
+                source_type=source.source_type,
+                title=source.title,
+                url=source.url,
+                document_id=source.document_id,
+                page_number=source.page_number,
+                retrieved_at=datetime.fromisoformat(source.retrieved_at),
+                source_metadata={
+                    "citation_id": source.citation_id,
+                    "excerpt": source.excerpt,
+                    "published_date": source.published_date,
+                    "provider": source.provider,
+                },
+            )
+        )
     await session.commit()
     await session.refresh(assistant_message)
     await session.refresh(conversation)
@@ -194,8 +284,8 @@ async def send_message(
     return ChatTurnResult(
         response=ChatTurnResponse(
             conversation=ConversationResponse.model_validate(conversation),
-            user_message=MessageResponse.model_validate(user_message),
-            assistant_message=MessageResponse.model_validate(assistant_message),
+            user_message=await _message_response(session, context.tenant_id, user_message),
+            assistant_message=await _message_response(session, context.tenant_id, assistant_message),
             memory_review_scheduled=review_due,
         ),
         review_due=review_due,

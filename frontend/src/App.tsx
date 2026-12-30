@@ -1,12 +1,19 @@
-import { FormEvent, KeyboardEvent, useEffect, useRef, useState } from "react";
+import { ChangeEvent, FormEvent, KeyboardEvent, ReactNode, useEffect, useRef, useState } from "react";
 import {
   Account,
   ChatMessage,
   Conversation,
+  FarmerDocument,
   Language,
   MemoryFiles,
+  ResearchEvent,
+  WebCitation,
+  WebSearchCandidate,
   clearMemoryFile,
   createConversation,
+  deleteDocument,
+  downloadDocumentFile,
+  getDocuments,
   getConversationMessages,
   getConversations,
   getMemoryFiles,
@@ -14,7 +21,9 @@ import {
   logout,
   refreshSession,
   register,
+  retryDocument,
   sendConversationMessage,
+  uploadDocument,
 } from "./api/client";
 
 const copy = {
@@ -47,6 +56,7 @@ const copy = {
     newChat: "New conversation",
     chat: "Chat",
     memory: "Memory",
+    documents: "My documents",
     memoryTitle: "What I’ll remember",
     userMemory: "About you",
     workspaceMemory: "Farm and workspace context",
@@ -61,6 +71,31 @@ const copy = {
     noConversations: "Your conversations will appear here.",
     memoryWarning: "Some saved text was hidden because it did not pass the memory safety check.",
     characters: "characters",
+    searching: "Searching the web",
+    candidatesFound: "Candidate pages found",
+    readingSource: "Reading this source",
+    contextReady: "Page context ready",
+    sourceFailed: "Could not read this page",
+    searchFailed: "Web research could not complete",
+    sources: "Sources",
+    searchCandidates: "Search results",
+    openSource: "Open source",
+    checked: "Checked",
+    uploadDocument: "Add a document",
+    uploading: "Uploading document…",
+    emptyDocuments: "Save a document here to use it in any conversation.",
+    documentLibrary: "Your private document library",
+    statusUploaded: "Queued",
+    statusProcessing: "Processing text…",
+    statusReady: "Ready in chats",
+    statusFailed: "Could not process",
+    retry: "Retry processing",
+    removeDocument: "Remove",
+    removeDocumentConfirm: "Remove this document from your library?",
+    page: "page",
+    downloadOriginal: "Open original document",
+    documentSearch: "Searching your saved documents",
+    documentEmpty: "No relevant passages found in your documents.",
   },
   ur: {
     eyebrow: "آپ کا زرعی معاون",
@@ -91,6 +126,7 @@ const copy = {
     newChat: "نئی گفتگو",
     chat: "گفتگو",
     memory: "یادداشت",
+    documents: "میرے دستاویزات",
     memoryTitle: "میں کیا یاد رکھوں گا",
     userMemory: "آپ کے بارے میں",
     workspaceMemory: "فارم اور ورک اسپیس کا سیاق",
@@ -105,6 +141,31 @@ const copy = {
     noConversations: "آپ کی گفتگو یہاں نظر آئے گی۔",
     memoryWarning: "حفاظتی جانچ کی وجہ سے کچھ محفوظ متن چھپا دیا گیا ہے۔",
     characters: "حروف",
+    searching: "ویب پر تلاش جاری ہے",
+    candidatesFound: "ممکنہ صفحات مل گئے",
+    readingSource: "یہ ماخذ پڑھا جا رہا ہے",
+    contextReady: "صفحے کا سیاق تیار ہے",
+    sourceFailed: "یہ صفحہ نہیں پڑھا جا سکا",
+    searchFailed: "ویب تحقیق مکمل نہیں ہو سکی",
+    sources: "ذرائع",
+    searchCandidates: "تلاش کے نتائج",
+    openSource: "ماخذ کھولیں",
+    checked: "تصدیق کا وقت",
+    uploadDocument: "دستاویز شامل کریں",
+    uploading: "دستاویز اپ لوڈ ہو رہی ہے…",
+    emptyDocuments: "یہاں دستاویز محفوظ کریں تاکہ اسے ہر گفتگو میں استعمال کیا جا سکے۔",
+    documentLibrary: "آپ کی نجی دستاویز لائبریری",
+    statusUploaded: "قطار میں ہے",
+    statusProcessing: "متن پڑھا جا رہا ہے…",
+    statusReady: "گفتگو کے لیے تیار",
+    statusFailed: "پروسیس نہیں ہو سکی",
+    retry: "دوبارہ کوشش کریں",
+    removeDocument: "ہٹائیں",
+    removeDocumentConfirm: "اس دستاویز کو لائبریری سے ہٹا دیں؟",
+    page: "صفحہ",
+    downloadOriginal: "اصل دستاویز کھولیں",
+    documentSearch: "آپ کی محفوظ دستاویزات تلاش ہو رہی ہیں",
+    documentEmpty: "دستاویزات میں متعلقہ متن نہیں ملا۔",
   },
 } satisfies Record<Language, Record<string, string>>;
 
@@ -289,14 +350,20 @@ function ChatWorkspace({
   const [conversations, setConversations] = useState<Conversation[]>([]);
   const [activeId, setActiveId] = useState<string | null>(null);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
-  const [tab, setTab] = useState<"chat" | "memory">("chat");
+  const [tab, setTab] = useState<"chat" | "memory" | "documents">("chat");
   const [memory, setMemory] = useState<MemoryFiles | null>(null);
+  const [documents, setDocuments] = useState<FarmerDocument[]>([]);
   const [draft, setDraft] = useState("");
   const [loading, setLoading] = useState(true);
   const [sending, setSending] = useState(false);
   const [error, setError] = useState("");
   const [activeMemoryLoad, setActiveMemoryLoad] = useState(false);
+  const [documentsLoading, setDocumentsLoading] = useState(false);
+  const [uploading, setUploading] = useState(false);
+  const [uploadNotice, setUploadNotice] = useState("");
+  const [researchActivity, setResearchActivity] = useState<ResearchActivity[]>([]);
   const messageEnd = useRef<HTMLDivElement>(null);
+  const documentInput = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
     let active = true;
@@ -329,6 +396,27 @@ function ChatWorkspace({
   }, [activeId, tab, text.error]);
 
   useEffect(() => {
+    if (tab !== "documents") return;
+    let active = true;
+    const loadDocuments = async () => {
+      try {
+        const items = await getDocuments();
+        if (active) setDocuments(items);
+      } catch (cause) {
+        if (active) setError(cause instanceof Error ? cause.message : text.error);
+      } finally {
+        if (active) setDocumentsLoading(false);
+      }
+    };
+    setDocumentsLoading(true);
+    void loadDocuments();
+    const timer = window.setInterval(() => {
+      void getDocuments().then((items) => { if (active) setDocuments(items); }).catch(() => undefined);
+    }, 2500);
+    return () => { active = false; window.clearInterval(timer); };
+  }, [tab, text.error]);
+
+  useEffect(() => {
     messageEnd.current?.scrollIntoView({ behavior: "smooth", block: "end" });
   }, [messages, sending]);
 
@@ -351,11 +439,15 @@ function ChatWorkspace({
     if (!content || !activeId || sending) return;
     setSending(true);
     setError("");
+    setResearchActivity([]);
     setDraft("");
     try {
-      const turn = await sendConversationMessage(activeId, content, language);
+      const turn = await sendConversationMessage(activeId, content, language, (event) => {
+        setResearchActivity((items) => updateResearchActivity(items, event));
+      });
       setMessages((items) => [...items, turn.user_message, turn.assistant_message]);
       setConversations((items) => items.map((item) => item.id === activeId ? turn.conversation : item));
+      setResearchActivity([]);
     } catch (cause) {
       setDraft(content);
       setError(cause instanceof Error ? cause.message : text.error);
@@ -374,6 +466,69 @@ function ChatWorkspace({
       setError(cause instanceof Error ? cause.message : text.error);
     } finally {
       setActiveMemoryLoad(false);
+    }
+  }
+
+  function showDocuments() {
+    setTab("documents");
+    setError("");
+  }
+
+  async function handleDocumentUpload(event: ChangeEvent<HTMLInputElement>) {
+    const file = event.currentTarget.files?.[0];
+    event.currentTarget.value = "";
+    if (!file) return;
+    setUploading(true);
+    setError("");
+    setUploadNotice("");
+    try {
+      const document = await uploadDocument(file);
+      setDocuments((items) => [document, ...items.filter((item) => item.id !== document.id)]);
+      setUploadNotice(`${file.name} — ${text.statusUploaded}`);
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : text.error);
+    } finally {
+      setUploading(false);
+    }
+  }
+
+  async function handleDeleteDocument(document: FarmerDocument) {
+    if (!window.confirm(`${text.removeDocumentConfirm}\n${document.filename}`)) return;
+    try {
+      await deleteDocument(document.id);
+      setDocuments((items) => items.filter((item) => item.id !== document.id));
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : text.error);
+    }
+  }
+
+  async function handleRetryDocument(document: FarmerDocument) {
+    try {
+      const updated = await retryDocument(document.id);
+      setDocuments((items) => items.map((item) => item.id === document.id ? updated : item));
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : text.error);
+    }
+  }
+
+  async function openDocument(documentId: string, pageNumber?: number | null) {
+    const popup = window.open("about:blank", "_blank");
+    if (popup) popup.opener = null;
+    try {
+      const blob = await downloadDocumentFile(documentId);
+      const objectUrl = URL.createObjectURL(blob);
+      if (popup) {
+        popup.location.href = `${objectUrl}${pageNumber ? `#page=${pageNumber}` : ""}`;
+      } else {
+        const link = window.document.createElement("a");
+        link.href = objectUrl;
+        link.download = "farmer-document";
+        link.click();
+      }
+      window.setTimeout(() => URL.revokeObjectURL(objectUrl), 60_000);
+    } catch (cause) {
+      popup?.close();
+      setError(cause instanceof Error ? cause.message : text.error);
     }
   }
 
@@ -411,6 +566,7 @@ function ChatWorkspace({
           <div className="sidebar-tabs">
             <button className={tab === "chat" ? "selected" : ""} type="button" onClick={() => setTab("chat")}>{text.chat}</button>
             <button className={tab === "memory" ? "selected" : ""} type="button" onClick={showMemory}>{text.memory}</button>
+            <button className={tab === "documents" ? "selected" : ""} type="button" onClick={showDocuments}>{text.documents}</button>
           </div>
           <div className="conversation-list" aria-label={text.chat}>
             {conversations.length === 0 && <p className="empty-list">{text.noConversations}</p>}
@@ -429,7 +585,15 @@ function ChatWorkspace({
         </aside>
 
         <main className="chat-main">
+          <input
+            ref={documentInput}
+            className="visually-hidden"
+            type="file"
+            accept=".pdf,.docx,.txt,.md,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document,text/plain,text/markdown"
+            onChange={handleDocumentUpload}
+          />
           {error && <p className="error-banner chat-error" role="alert">{error}</p>}
+          {uploadNotice && <p className="success-banner chat-error">{uploadNotice}</p>}
           {tab === "chat" ? (
             <section className="chat-conversation" aria-label={text.chat}>
               <div className="chat-messages" aria-live="polite">
@@ -442,16 +606,18 @@ function ChatWorkspace({
                   </div>
                 )}
                 {messages.map((message) => (
-                  <article className={`message-row ${message.role}`} key={message.id}>
-                    <div className="message-bubble">
-                      <p>{message.content}</p>
-                    </div>
-                  </article>
+                  <MessageBubble key={message.id} message={message} text={text} language={language} onOpenDocument={openDocument} />
                 ))}
+                {sending && researchActivity.length > 0 && (
+                  <ResearchActivityPanel items={researchActivity} text={text} onOpenDocument={openDocument} />
+                )}
                 {sending && <div className="thinking-indicator"><span />{text.thinking}</div>}
                 <div ref={messageEnd} />
               </div>
               <form className="chat-composer" onSubmit={submitMessage}>
+                <button className="attach-button" type="button" onClick={() => documentInput.current?.click()} disabled={uploading} aria-label={text.uploadDocument} title={text.uploadDocument}>
+                  {uploading ? "…" : "＋"}
+                </button>
                 <textarea
                   value={draft}
                   onChange={(event) => setDraft(event.target.value)}
@@ -466,11 +632,164 @@ function ChatWorkspace({
               </form>
             </section>
           ) : (
-            <MemoryPanel memory={memory} loading={activeMemoryLoad} text={text} onClear={clearFile} />
+            tab === "memory" ? (
+              <MemoryPanel memory={memory} loading={activeMemoryLoad} text={text} onClear={clearFile} />
+            ) : (
+              <DocumentsPanel
+                documents={documents}
+                loading={documentsLoading}
+                uploading={uploading}
+                text={text}
+                onUpload={() => documentInput.current?.click()}
+                onDelete={handleDeleteDocument}
+                onRetry={handleRetryDocument}
+              />
+            )
           )}
         </main>
       </div>
     </div>
+  );
+}
+
+type ResearchActivity =
+  | { kind: "search"; query: string }
+  | { kind: "document_search"; query: string }
+  | { kind: "candidates"; query: string; results: WebSearchCandidate[] }
+  | { kind: "reading"; url: string; title: string }
+  | { kind: "context"; source: WebCitation }
+  | { kind: "failed"; url: string; message: string }
+  | { kind: "error"; message: string };
+
+function updateResearchActivity(items: ResearchActivity[], event: ResearchEvent): ResearchActivity[] {
+  if (event.type === "document_search_started") return [...items, { kind: "document_search", query: event.query }];
+  if (event.type === "search_started") return [...items, { kind: "search", query: event.query }];
+  if (event.type === "search_results") return [...items, { kind: "candidates", query: event.query, results: event.results }];
+  if (event.type === "source_reading") return [...items, { kind: "reading", url: event.url, title: event.title }];
+  if (event.type === "source_context") {
+    return [...items.filter((item) => !(item.kind === "reading" && item.url === event.source.url)), { kind: "context", source: event.source }];
+  }
+  if (event.type === "source_failed") {
+    return [...items.filter((item) => !(item.kind === "reading" && item.url === event.url)), { kind: "failed", url: event.url, message: event.message }];
+  }
+  if (event.type === "tool_error") return [...items, { kind: "error", message: event.message }];
+  return items;
+}
+
+function MessageBubble({
+  message,
+  text,
+  language,
+  onOpenDocument,
+}: {
+  message: ChatMessage;
+  text: (typeof copy)[Language];
+  language: Language;
+  onOpenDocument: (documentId: string, pageNumber?: number | null) => Promise<void>;
+}) {
+  return (
+    <article className={`message-row ${message.role}`}>
+      <div className="message-bubble">
+        <p>{renderCitations(message.content, message.sources || [], onOpenDocument)}</p>
+        {message.role === "assistant" && message.sources?.length > 0 && (
+          <div className="message-sources">
+            <p className="sources-heading">{text.sources}</p>
+            {message.sources.map((source) => (
+              <div className="source-card" key={source.citation_id}>
+                <span className="source-citation">[{source.citation_id}]</span>
+                <span className="source-card-copy">
+                  <strong>{source.title}</strong>
+                  {source.excerpt && <span>{source.excerpt}</span>}
+                  {source.page_number && <small>{text.page} {source.page_number}</small>}
+                  {source.url && <small>{source.url}</small>}
+                  {source.retrieved_at && <small>{text.checked}: {formatSourceDate(source.retrieved_at, language)}</small>}
+                </span>
+                  {source.url ? (
+                    <a className="source-open-link" href={source.url} target="_blank" rel="noreferrer noopener" aria-label={`${text.openSource}: ${source.title}`}>↗</a>
+                  ) : source.document_id ? (
+                  <button className="source-open-link" type="button" onClick={() => onOpenDocument(source.document_id!, source.page_number)} aria-label={`${text.downloadOriginal}: ${source.title}`}>↗</button>
+                ) : null}
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+    </article>
+  );
+}
+
+function formatSourceDate(value: string, language: Language): string {
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return value;
+  return new Intl.DateTimeFormat(language === "ur" ? "ur-PK" : "en", {
+    dateStyle: "medium",
+    timeStyle: "short",
+  }).format(date);
+}
+
+function renderCitations(
+  content: string,
+  sources: WebCitation[],
+  onOpenDocument: (documentId: string, pageNumber?: number | null) => Promise<void>,
+): ReactNode[] {
+  const sourceById = new Map(sources.map((source) => [source.citation_id, source]));
+  const parts: ReactNode[] = [];
+  const marker = /\[([SD]\d+)\]/g;
+  let cursor = 0;
+  for (const match of content.matchAll(marker)) {
+    const index = match.index ?? 0;
+    if (index > cursor) parts.push(content.slice(cursor, index));
+    const citationId = match[1];
+    const source = sourceById.get(citationId);
+    parts.push(source?.url ? (
+      <a className="inline-citation" href={source.url} key={`${index}-${citationId}`} target="_blank" rel="noreferrer noopener">[{citationId}]</a>
+    ) : source?.document_id ? (
+      <button className="inline-citation" key={`${index}-${citationId}`} type="button" onClick={() => onOpenDocument(source.document_id!, source.page_number)}>[{citationId}]</button>
+    ) : match[0]);
+    cursor = index + match[0].length;
+  }
+  if (cursor < content.length) parts.push(content.slice(cursor));
+  return parts;
+}
+
+function ResearchActivityPanel({
+  items,
+  text,
+  onOpenDocument,
+}: {
+  items: ResearchActivity[];
+  text: (typeof copy)[Language];
+  onOpenDocument: (documentId: string, pageNumber?: number | null) => Promise<void>;
+}) {
+  return (
+    <section className="research-activity" aria-live="polite">
+      {items.map((item, index) => {
+        if (item.kind === "search") return <p className="activity-line" key={`search-${index}`}><span className="activity-dot searching" />{text.searching}: <strong>{item.query}</strong></p>;
+        if (item.kind === "document_search") return <p className="activity-line" key={`doc-search-${index}`}><span className="activity-dot searching" />{text.documentSearch}: <strong>{item.query}</strong></p>;
+        if (item.kind === "candidates") return (
+          <details className="candidate-results" key={`candidates-${index}`}>
+            <summary>{item.results.length} {text.candidatesFound}</summary>
+            <ul>{item.results.map((result) => <li key={result.url}><a href={result.url} target="_blank" rel="noreferrer noopener">{result.title}</a><span>{result.description}</span></li>)}</ul>
+          </details>
+        );
+        if (item.kind === "reading") return <p className="activity-line" key={`reading-${index}`}><span className="activity-dot searching" />{text.readingSource}: <a href={item.url} target="_blank" rel="noreferrer noopener">{item.title} ↗</a></p>;
+        if (item.kind === "context") return (
+          <article className="context-preview" key={`context-${item.source.citation_id}`}>
+            <div><span className="source-citation">[{item.source.citation_id}]</span><strong>{text.contextReady}</strong></div>
+            <p>{item.source.excerpt}</p>
+            {item.source.url ? (
+              <a href={item.source.url} target="_blank" rel="noreferrer noopener">{item.source.title} ↗</a>
+            ) : item.source.document_id ? (
+              <button className="source-doc-button" type="button" onClick={() => onOpenDocument(item.source.document_id!, item.source.page_number)}>
+                {item.source.title}{item.source.page_number ? ` · ${text.page} ${item.source.page_number}` : ""} ↗
+              </button>
+            ) : <span>{item.source.title}</span>}
+          </article>
+        );
+        if (item.kind === "failed") return <p className="activity-line failed" key={`failed-${index}`}>{text.sourceFailed}: <a href={item.url} target="_blank" rel="noreferrer noopener">{item.url}</a> — {item.message}</p>;
+        return <p className="activity-line failed" key={`error-${index}`}>{text.searchFailed}: {item.message}</p>;
+      })}
+    </section>
   );
 }
 
@@ -500,6 +819,71 @@ function MemoryPanel({
       )}
     </section>
   );
+}
+
+function DocumentsPanel({
+  documents,
+  loading,
+  uploading,
+  text,
+  onUpload,
+  onDelete,
+  onRetry,
+}: {
+  documents: FarmerDocument[];
+  loading: boolean;
+  uploading: boolean;
+  text: (typeof copy)[Language];
+  onUpload: () => void;
+  onDelete: (document: FarmerDocument) => Promise<void>;
+  onRetry: (document: FarmerDocument) => Promise<void>;
+}) {
+  return (
+    <section className="documents-panel">
+      <div className="documents-heading">
+        <div>
+          <p className="eyebrow">{text.eyebrow}</p>
+          <h1>{text.documents}</h1>
+          <p>{text.documentLibrary}</p>
+        </div>
+        <button className="primary-button document-upload-button" type="button" onClick={onUpload} disabled={uploading}>
+          {uploading ? text.uploading : `＋ ${text.uploadDocument}`}
+        </button>
+      </div>
+      {loading && <p className="document-empty">{text.thinking}</p>}
+      {!loading && documents.length === 0 && <p className="document-empty">{text.emptyDocuments}</p>}
+      {!loading && documents.length > 0 && (
+        <div className="document-list">
+          {documents.map((document) => (
+            <article className="document-row" key={document.id}>
+              <span className="document-type-icon" aria-hidden="true">▤</span>
+              <div className="document-copy">
+                <strong>{document.filename}</strong>
+                <span>{formatFileSize(document.size_bytes)} · {documentStatus(document, text)}</span>
+                {document.processing_error && <small>{document.processing_error}</small>}
+              </div>
+              <div className="document-actions">
+                {document.processing_status === "failed" && <button className="quiet-button" type="button" onClick={() => onRetry(document)}>{text.retry}</button>}
+                {document.processing_status === "ready" && <span className="document-ready-dot" aria-label={text.statusReady}>●</span>}
+                <button className="quiet-button document-remove" type="button" onClick={() => onDelete(document)}>{text.removeDocument}</button>
+              </div>
+            </article>
+          ))}
+        </div>
+      )}
+    </section>
+  );
+}
+
+function documentStatus(document: FarmerDocument, text: (typeof copy)[Language]): string {
+  if (document.processing_status === "ready") return text.statusReady;
+  if (document.processing_status === "processing") return text.statusProcessing;
+  if (document.processing_status === "failed") return text.statusFailed;
+  return text.statusUploaded;
+}
+
+function formatFileSize(bytes: number): string {
+  return bytes < 1_000_000 ? `${Math.max(1, Math.round(bytes / 1_000))} KB` : `${(bytes / 1_000_000).toFixed(1)} MB`;
 }
 
 function MemoryCard({

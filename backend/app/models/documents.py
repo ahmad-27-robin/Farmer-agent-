@@ -10,6 +10,8 @@ from sqlalchemy import (
     ForeignKeyConstraint,
     Index,
     Integer,
+    literal_column,
+    literal_column,
     String,
     Text,
     UniqueConstraint,
@@ -84,6 +86,18 @@ class DocumentChunk(UUIDPrimaryKeyMixin, Base):
         ),
         UniqueConstraint("tenant_id", "document_id", "chunk_index", name="uq_document_chunks_position"),
         Index("ix_document_chunks_tenant_document", "tenant_id", "document_id"),
+        Index(
+            "ix_document_chunks_content_fts",
+            func.to_tsvector(literal_column("'simple'"), literal_column("content")),
+            postgresql_using="gin",
+        ),
+        Index(
+            "ix_document_chunks_content_fts",
+            func.to_tsvector(
+                literal_column("'simple'"), literal_column("content")
+            ),
+            postgresql_using="gin",
+        ),
         Index(
             "ix_document_chunks_embedding_hnsw",
             "embedding",

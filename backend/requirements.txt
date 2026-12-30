@@ -11,6 +11,8 @@ PyJWT
 openai
 openai-agents
 python-multipart
+pypdf
+python-docx
 httpx
 pytest
 pytest-asyncio

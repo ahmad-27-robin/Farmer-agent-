@@ -1,8 +1,11 @@
+import json
 import uuid
 
 import pytest
 from httpx import AsyncClient
 
+from app.agent.memory_tools import WebCitation
+from app.api.v1.endpoints import conversations as conversation_endpoint
 from app.services import conversations as conversation_service
 from app.services.memory import memory_file_store
 from app.services.memory_store import MemoryEditRequest, MemoryOperation
@@ -140,3 +143,88 @@ async def test_chat_history_is_saved_and_searchable_with_memory_files(
         headers={"Authorization": f"Bearer {other_user.json()['access_token']}"},
     )
     assert cross_tenant.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_stream_shows_research_context_and_saves_citations(
+    client: AsyncClient,
+    created_accounts: dict[str, list[uuid.UUID]],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:
+    registered = await client.post(
+        "/api/v1/auth/register",
+        json={
+            "email": f"sources-{uuid.uuid4().hex}@example.com",
+            "password": "correct horse battery staple 2026",
+            "display_name": "Source Test Farmer",
+            "tenant_name": "Source Test Workspace",
+            "preferred_language": "en",
+            "preferred_units": "local",
+        },
+    )
+    assert registered.status_code == 201, registered.text
+    user_id = uuid.UUID(registered.json()["user"]["id"])
+    tenant_id = uuid.UUID(registered.json()["tenant"]["id"])
+    created_accounts["users"].append(user_id)
+    created_accounts["tenants"].append(tenant_id)
+    headers = {"Authorization": f"Bearer {registered.json()['access_token']}"}
+    monkeypatch.setattr(memory_file_store, "root", tmp_path)
+
+    async def fake_agent(*, input_text, snapshot, language, context):
+        await context.progress_sink({"type": "search_started", "query": "current crop guidance"})
+        await context.progress_sink(
+            {
+                "type": "source_context",
+                "source": {
+                    "citation_id": "S1",
+                    "title": "Agriculture department guide",
+                    "url": "https://agriculture.example.gov/guidance",
+                    "excerpt": "Use the product label and local agricultural guidance.",
+                    "retrieved_at": "2026-12-28T10:00:00+00:00",
+                    "published_date": "2026-10-01",
+                    "provider": "tavily",
+                },
+            }
+        )
+        context.sources.append(
+            WebCitation(
+                citation_id="S1",
+                title="Agriculture department guide",
+                url="https://agriculture.example.gov/guidance",
+                excerpt="Use the product label and local agricultural guidance.",
+                retrieved_at="2026-12-28T10:00:00+00:00",
+                published_date="2026-10-01",
+            )
+        )
+        return "The guidance says to follow the label [S1]."
+
+    monkeypatch.setattr(conversation_service, "ensure_agent_configured", lambda: None)
+    monkeypatch.setattr(conversation_service, "run_farmer_agent", fake_agent)
+    monkeypatch.setattr(conversation_endpoint, "ensure_agent_configured", lambda: None)
+    async def skip_review(*_args):
+        return None
+    monkeypatch.setattr(conversation_endpoint, "review_conversation_memory", skip_review)
+
+    conversation = await client.post("/api/v1/conversations", headers=headers)
+    conversation_id = conversation.json()["id"]
+    streamed = await client.post(
+        f"/api/v1/conversations/{conversation_id}/messages/stream",
+        headers=headers,
+        json={"content": "Look up current crop guidance", "language": "en"},
+    )
+    assert streamed.status_code == 200
+    events = [
+        json.loads(block.removeprefix("data: "))
+        for block in streamed.text.strip().split("\n\n")
+        if block.startswith("data: ")
+    ]
+    assert [item["type"] for item in events] == ["search_started", "source_context", "final"]
+    final_turn = events[-1]["turn"]
+    assert "[S1]" in final_turn["assistant_message"]["content"]
+    assert final_turn["assistant_message"]["sources"][0]["url"] == "https://agriculture.example.gov/guidance"
+
+    persisted = await client.get(
+        f"/api/v1/conversations/{conversation_id}/messages", headers=headers
+    )
+    assert persisted.json()[-1]["sources"][0]["citation_id"] == "S1"

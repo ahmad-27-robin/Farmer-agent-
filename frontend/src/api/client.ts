@@ -47,6 +47,46 @@ export interface ChatMessage {
   input_type: string;
   language: Language | null;
   created_at: string;
+  sources: WebCitation[];
+}
+
+export interface WebCitation {
+  citation_id: string;
+  title: string;
+  url: string | null;
+  excerpt: string;
+  retrieved_at: string | null;
+  published_date: string | null;
+  provider: string | null;
+  source_type: "web" | "document" | "weather" | "farm_record";
+  document_id: string | null;
+  page_number: number | null;
+}
+
+export interface WebSearchCandidate {
+  title: string;
+  url: string;
+  description: string;
+  position: number;
+  published_date?: string | null;
+}
+
+export type ResearchEvent =
+  | { type: "document_search_started"; query: string }
+  | { type: "search_started"; query: string }
+  | { type: "search_results"; query: string; results: WebSearchCandidate[] }
+  | { type: "source_reading"; url: string; title: string }
+  | { type: "source_context"; source: WebCitation }
+  | { type: "source_failed"; url: string; message: string }
+  | { type: "tool_error"; tool: string; message: string }
+  | { type: "final"; turn: ChatTurn }
+  | { type: "error"; status_code: number; message: string };
+
+export interface ChatTurn {
+  conversation: Conversation;
+  user_message: ChatMessage;
+  assistant_message: ChatMessage;
+  memory_review_scheduled: boolean;
 }
 
 export interface MemoryFile {
@@ -60,6 +100,17 @@ export interface MemoryFile {
 export interface MemoryFiles {
   user: MemoryFile;
   workspace: MemoryFile;
+}
+
+export interface FarmerDocument {
+  id: string;
+  filename: string;
+  scope: "conversation" | "library";
+  content_type: string;
+  size_bytes: number;
+  processing_status: "uploaded" | "processing" | "ready" | "failed";
+  processing_error: string | null;
+  created_at: string;
 }
 
 interface RegisterPayload {
@@ -136,7 +187,9 @@ export async function logout(): Promise<void> {
 
 async function apiRequest<T>(path: string, init: RequestInit = {}, retry = true): Promise<T> {
   const headers = new Headers(init.headers);
-  if (init.body && !headers.has("Content-Type")) headers.set("Content-Type", "application/json");
+  if (init.body && !(init.body instanceof FormData) && !headers.has("Content-Type")) {
+    headers.set("Content-Type", "application/json");
+  }
   if (activeAccessToken) headers.set("Authorization", `Bearer ${activeAccessToken}`);
 
   let response = await fetch(`${API_BASE}${path}`, {
@@ -187,15 +240,66 @@ export function getConversationMessages(conversationId: string): Promise<ChatMes
   return apiRequest<ChatMessage[]>(`/api/v1/conversations/${conversationId}/messages`);
 }
 
-export function sendConversationMessage(
+export async function sendConversationMessage(
   conversationId: string,
   content: string,
   language: Language,
-): Promise<{ conversation: Conversation; user_message: ChatMessage; assistant_message: ChatMessage; memory_review_scheduled: boolean }> {
-  return apiRequest(`/api/v1/conversations/${conversationId}/messages`, {
-    method: "POST",
-    body: JSON.stringify({ content, language }),
-  });
+  onEvent: (event: ResearchEvent) => void,
+): Promise<ChatTurn> {
+  const path = `/api/v1/conversations/${conversationId}/messages/stream`;
+  const body = JSON.stringify({ content, language });
+
+  async function startStream(): Promise<Response> {
+    const headers = new Headers({ "Content-Type": "application/json" });
+    if (activeAccessToken) headers.set("Authorization", `Bearer ${activeAccessToken}`);
+    return fetch(`${API_BASE}${path}`, {
+      method: "POST",
+      body,
+      headers,
+      credentials: "include",
+    });
+  }
+
+  let response = await startStream();
+  if (response.status === 401) {
+    const session = await refreshSession();
+    setAccessToken(session.access_token);
+    response = await startStream();
+  }
+  if (!response.ok) return parseResponse<ChatTurn>(response);
+  if (!response.body) throw new Error("The chat stream was not available. Please try again.");
+
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  let finalTurn: ChatTurn | null = null;
+
+  function processBlock(block: string) {
+    const data = block.split("\n").filter((line) => line.startsWith("data:")).map((line) => line.slice(5).trim()).join("\n");
+    if (!data) return;
+    const event = JSON.parse(data) as ResearchEvent;
+    if (event.type === "final") finalTurn = event.turn;
+    if (event.type === "error") throw new Error(event.message);
+    onEvent(event);
+  }
+
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      buffer += decoder.decode(value, { stream: !done }).replaceAll("\r\n", "\n");
+      let boundary = buffer.indexOf("\n\n");
+      while (boundary >= 0) {
+        processBlock(buffer.slice(0, boundary));
+        buffer = buffer.slice(boundary + 2);
+        boundary = buffer.indexOf("\n\n");
+      }
+      if (done) break;
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  if (!finalTurn) throw new Error("The chat ended before the assistant finished its reply.");
+  return finalTurn;
 }
 
 export function getMemoryFiles(): Promise<MemoryFiles> {
@@ -204,4 +308,43 @@ export function getMemoryFiles(): Promise<MemoryFiles> {
 
 export function clearMemoryFile(target: "user" | "memory"): Promise<MemoryFile> {
   return apiRequest<MemoryFile>(`/api/v1/memory/${target}`, { method: "DELETE" });
+}
+
+export function getDocuments(): Promise<FarmerDocument[]> {
+  return apiRequest<FarmerDocument[]>("/api/v1/documents");
+}
+
+export function uploadDocument(file: File): Promise<FarmerDocument> {
+  const form = new FormData();
+  form.append("file", file);
+  form.append("scope", "library");
+  return apiRequest<FarmerDocument>("/api/v1/documents", {
+    method: "POST",
+    body: form,
+  });
+}
+
+export function deleteDocument(documentId: string): Promise<void> {
+  return apiRequest<void>(`/api/v1/documents/${documentId}`, { method: "DELETE" });
+}
+
+export function retryDocument(documentId: string): Promise<FarmerDocument> {
+  return apiRequest<FarmerDocument>(`/api/v1/documents/${documentId}/retry`, { method: "POST" });
+}
+
+export async function downloadDocumentFile(documentId: string): Promise<Blob> {
+  const path = `/api/v1/documents/${documentId}/file`;
+  const request = () => {
+    const headers = new Headers();
+    if (activeAccessToken) headers.set("Authorization", `Bearer ${activeAccessToken}`);
+    return fetch(`${API_BASE}${path}`, { headers, credentials: "include" });
+  };
+  let response = await request();
+  if (response.status === 401) {
+    const session = await refreshSession();
+    setAccessToken(session.access_token);
+    response = await request();
+  }
+  if (!response.ok) return parseResponse<Blob>(response);
+  return response.blob();
 }

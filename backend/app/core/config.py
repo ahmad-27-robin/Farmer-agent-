@@ -23,6 +23,13 @@ class Settings(BaseSettings):
     openai_api_key: SecretStr | None = None
     openai_chat_model: str = "gpt-6.3-astra"
     memory_review_model: str = "gpt-6.3-astra"
+    tavily_api_key: SecretStr | None = None
+    tavily_search_country: str | None = None
+    web_search_timeout_seconds: float = 25.0
+    document_storage_dir: Path = Path("data/uploads")
+    embedding_model: str = "text-embedding-3-small"
+    max_document_upload_bytes: int = 15_000_000
+    document_worker_poll_seconds: float = 2.0
 
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 

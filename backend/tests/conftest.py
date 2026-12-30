@@ -10,6 +10,7 @@ from app.main import app
 from app.models.auth import Tenant, TenantMembership, User
 from app.models.farm import Farm
 from app.models.messaging import Conversation
+from app.models.documents import Document
 
 
 @pytest_asyncio.fixture
@@ -30,6 +31,7 @@ async def created_accounts() -> AsyncIterator[dict[str, list[uuid.UUID]]]:
             await session.execute(
                 delete(Conversation).where(Conversation.tenant_id.in_(tracked["tenants"]))
             )
+            await session.execute(delete(Document).where(Document.tenant_id.in_(tracked["tenants"])))
             await session.execute(delete(Farm).where(Farm.tenant_id.in_(tracked["tenants"])))
             await session.execute(
                 delete(TenantMembership).where(

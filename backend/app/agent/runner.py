@@ -2,7 +2,14 @@ from agents import Agent, OpenAIProvider, RunConfig, Runner
 from openai import AsyncOpenAI
 
 from app.agent.instructions import farmer_assistant_instructions, memory_reviewer_instructions
-from app.agent.memory_tools import FarmerAgentContext, manage_memory, search_conversation_history
+from app.agent.memory_tools import (
+    FarmerAgentContext,
+    manage_memory,
+    search_conversation_history,
+    search_my_documents,
+    web_extract,
+    web_search,
+)
 from app.core.config import settings
 from app.services.memory_store import MemorySnapshot
 
@@ -34,7 +41,13 @@ async def run_farmer_agent(
         name="Farmer Assistant",
         instructions=farmer_assistant_instructions(snapshot, language),
         model=settings.openai_chat_model,
-        tools=[manage_memory, search_conversation_history],
+        tools=[
+            manage_memory,
+            search_conversation_history,
+            search_my_documents,
+            web_search,
+            web_extract,
+        ],
     )
     async with AsyncOpenAI(api_key=key) as client:
         result = await Runner.run(
