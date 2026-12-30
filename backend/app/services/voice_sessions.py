@@ -8,10 +8,14 @@ from datetime import UTC, datetime
 from typing import Any
 
 from openai import APIError, APIStatusError, AsyncOpenAI
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.agent.memory_tools import AttachedLeafImage
 from app.core.config import settings
 from app.db.session import AsyncSessionFactory
+from app.models.documents import Document
+from app.models.vision import MessageAttachment
 from app.repositories.auth import AuthRepository
 from app.schemas.conversations import ChatMessageRequest
 from app.services.auth import AuthContext
@@ -20,6 +24,7 @@ from app.services.conversations import (
     get_conversation,
     send_message,
 )
+from app.services.documents import DocumentServiceError, delete_document
 from app.services.memory_review import review_conversation_memory
 
 logger = logging.getLogger(__name__)
@@ -42,10 +47,12 @@ class ActiveVoiceSession:
     auth_session_id: uuid.UUID
     conversation_id: uuid.UUID
     language: str
+    role: str = "owner"
     connection_ready: asyncio.Event = field(default_factory=asyncio.Event)
     closed: asyncio.Event = field(default_factory=asyncio.Event)
     call_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     call_results: dict[str, str] = field(default_factory=dict)
+    images: list[AttachedLeafImage] = field(default_factory=list)
     connection: Any | None = None
     task: asyncio.Task[None] | None = None
     error: str | None = None
@@ -77,7 +84,10 @@ class VoiceSessionManager:
             "and greetings, call ask_farmer_assistant and speak its "
             "answer without adding unsupported claims. The backend applies the application's tenant "
             "permissions, memory rules, citations, and farming guidance. Do not claim a diagnosis is "
-            "confirmed. Do not provide weather services. Ask a short clarifying question through the backend when needed."
+            "confirmed. Do not provide weather services. If the farmer attached photos to this call, "
+            "the backend will provide their current 1-based indices; include the relevant index or indices "
+            "in the tool call for image questions. You cannot see image bytes directly. Ask a short clarifying "
+            "question through the backend when needed."
         )
         return {
             "model": settings.openai_live_model,
@@ -102,6 +112,8 @@ class VoiceSessionManager:
                     "model": settings.openai_chat_model,
                     "instructions": (
                         "Route every farmer utterance through the ask_farmer_assistant function. "
+                        "For photo questions, pass the relevant current 1-based photo number(s) in "
+                        "attachment_numbers; pass an empty array when no photo is relevant. "
                         "Do not invent user, tenant, conversation, document, or filesystem identifiers."
                     ),
                     "tools": [
@@ -118,9 +130,14 @@ class VoiceSessionManager:
                                     "query": {
                                         "type": "string",
                                         "description": "The farmer's current request, faithfully transcribed.",
-                                    }
+                                    },
+                                    "attachment_numbers": {
+                                        "type": "array",
+                                        "items": {"type": "integer"},
+                                        "description": "Current voice-call photo indices, 1-based; use [] when no photo is relevant.",
+                                    },
                                 },
-                                "required": ["query"],
+                                "required": ["query", "attachment_numbers"],
                                 "additionalProperties": False,
                             },
                             "strict": True,
@@ -186,6 +203,7 @@ class VoiceSessionManager:
             auth_session_id=context.session_id,
             conversation_id=conversation_id,
             language=language,
+            role=context.role,
         )
         async with self._lock:
             self._sessions[session_id] = active
@@ -199,6 +217,143 @@ class VoiceSessionManager:
             await self._forget_session(active)
             raise VoiceSessionError(502, "The voice backend could not connect to its secure tool channel")
         return session_id, answer_sdp
+
+    async def add_image(
+        self,
+        *,
+        session_id: str,
+        context: AuthContext,
+        conversation_id: uuid.UUID,
+        document_id: uuid.UUID,
+    ) -> int:
+        active = await self._get_owned_session(session_id, context, conversation_id)
+        async with active.call_lock:
+            for index, image in enumerate(active.images, start=1):
+                if image.document_id == document_id:
+                    return index
+            if len(active.images) >= 3:
+                raise VoiceSessionError(422, "Attach up to three photos during a voice session")
+            async with AsyncSessionFactory() as session:
+                image = await session.scalar(
+                    select(Document).where(
+                        Document.id == document_id,
+                        Document.tenant_id == context.tenant_id,
+                        Document.uploaded_by_user_id == context.user_id,
+                        Document.conversation_id == conversation_id,
+                        Document.scope == "conversation",
+                        Document.asset_type == "image",
+                    )
+                )
+                if image is None:
+                    raise VoiceSessionError(404, "Voice photo not found")
+                active.images.append(
+                    AttachedLeafImage(
+                        document_id=image.id,
+                        filename=image.filename,
+                        content_type=image.content_type,
+                        storage_key=image.storage_key,
+                    )
+                )
+            await self._send_image_context(active)
+            return len(active.images)
+
+    async def remove_image(
+        self,
+        *,
+        session_id: str,
+        context: AuthContext,
+        conversation_id: uuid.UUID,
+        document_id: uuid.UUID,
+    ) -> None:
+        active = await self._get_owned_session(session_id, context, conversation_id)
+        async with active.call_lock:
+            image_index = next(
+                (index for index, image in enumerate(active.images) if image.document_id == document_id),
+                None,
+            )
+            if image_index is None:
+                raise VoiceSessionError(404, "Voice photo not found")
+            active.images.pop(image_index)
+            await self._send_image_context(active)
+            await self._delete_if_unattached(context, document_id)
+
+    async def _get_owned_session(
+        self,
+        session_id: str,
+        context: AuthContext,
+        conversation_id: uuid.UUID,
+    ) -> ActiveVoiceSession:
+        async with self._lock:
+            active = self._sessions.get(session_id)
+        if (
+            active is None
+            or active.user_id != context.user_id
+            or active.tenant_id != context.tenant_id
+            or active.conversation_id != conversation_id
+        ):
+            raise VoiceSessionError(404, "Voice session not found")
+        return active
+
+    async def _send_image_context(self, active: ActiveVoiceSession) -> None:
+        connection = active.connection
+        if connection is None:
+            return
+        if active.images:
+            files = "\n".join(
+                f"{index}. private leaf photo"
+                for index, _image in enumerate(active.images, start=1)
+            )
+            content = (
+                "The farmer attached these photos to the current voice call. You cannot view their image bytes. "
+                "For a photo question, pass the relevant 1-based number(s) in attachment_numbers to "
+                f"ask_farmer_assistant.\n{files}"
+            )
+        else:
+            content = "The farmer has removed all photos from the current voice call."
+        try:
+            await connection.send(
+                {
+                    "type": "session.thinking.append",
+                    "event_id": str(uuid.uuid4()),
+                    "delegation_id": None,
+                    "content": content,
+                }
+            )
+        except Exception:
+            logger.warning("Could not update Live voice context with the current photo list")
+
+    async def _delete_if_unattached(
+        self,
+        context: AuthContext,
+        document_id: uuid.UUID,
+    ) -> None:
+        try:
+            async with AsyncSessionFactory() as session:
+                linked_message = await session.scalar(
+                    select(MessageAttachment.message_id)
+                    .where(
+                        MessageAttachment.tenant_id == context.tenant_id,
+                        MessageAttachment.document_id == document_id,
+                    )
+                    .limit(1)
+                )
+                if linked_message is None:
+                    await delete_document(session, context, document_id)
+        except DocumentServiceError:
+            logger.exception("Could not remove an unlinked voice photo")
+
+    async def _cleanup_unattached_images(self, active: ActiveVoiceSession) -> None:
+        async with active.call_lock:
+            images = list(active.images)
+            active.images.clear()
+        context = AuthContext(
+            user_id=active.user_id,
+            tenant_id=active.tenant_id,
+            session_id=active.auth_session_id,
+            role=active.role,
+        )
+        for image in images:
+            await self._delete_if_unattached(context, image.document_id)
 
     @staticmethod
     def _event_dict(event: Any) -> dict[str, Any]:
@@ -255,9 +410,14 @@ class VoiceSessionManager:
         finally:
             active.connection = None
             active.connection_ready.set()
-            active.closed.set()
-            async with self._lock:
-                self._sessions.pop(active.session_id, None)
+            try:
+                await self._cleanup_unattached_images(active)
+            except Exception:
+                logger.exception("Voice photo cleanup failed")
+            finally:
+                active.closed.set()
+                async with self._lock:
+                    self._sessions.pop(active.session_id, None)
 
     @staticmethod
     def _function_call_from_event(event: dict[str, Any]) -> dict[str, Any] | None:
@@ -330,6 +490,19 @@ class VoiceSessionManager:
             if not isinstance(query, str) or not query.strip():
                 return json.dumps({"error": "Please repeat your question."})
             query = query.strip()[:12_000]
+            attachment_numbers = arguments.get("attachment_numbers", [])
+            if not isinstance(attachment_numbers, list) or len(attachment_numbers) > 3:
+                return json.dumps({"error": "Choose up to three of the photos attached to this call."})
+            if any(type(number) is not int for number in attachment_numbers):
+                return json.dumps({"error": "Photo references must be numbered indices."})
+            if len(set(attachment_numbers)) != len(attachment_numbers):
+                return json.dumps({"error": "A photo cannot be attached twice to one voice turn."})
+            if any(number < 1 or number > len(active.images) for number in attachment_numbers):
+                return json.dumps({"error": "One of those photos is no longer attached to this call."})
+            attachment_ids = [
+                active.images[number - 1].document_id
+                for number in attachment_numbers
+            ]
 
             async with AsyncSessionFactory() as session:
                 principal = await AuthRepository(session).get_active_principal(
@@ -352,7 +525,11 @@ class VoiceSessionManager:
                     session,
                     context,
                     active.conversation_id,
-                    ChatMessageRequest(content=query, language=active.language),
+                    ChatMessageRequest(
+                        content=query,
+                        language=active.language,
+                        attachment_ids=attachment_ids,
+                    ),
                     input_type="voice",
                 )
             if turn.review_due:

@@ -129,6 +129,10 @@ export interface VoiceSession {
   sdp: string;
 }
 
+export interface VoiceImageAttachment extends ImageAttachment {
+  attachment_number: number;
+}
+
 export interface MemoryFile {
   target: "user" | "memory";
   content: string;
@@ -290,6 +294,30 @@ export function createVoiceSession(conversationId: string, sdp: string): Promise
 export function endVoiceSession(conversationId: string, sessionId: string): Promise<void> {
   return apiRequest<void>(
     `/api/v1/conversations/${conversationId}/voice/session/${encodeURIComponent(sessionId)}`,
+    { method: "DELETE" },
+  );
+}
+
+export function uploadVoiceImage(
+  conversationId: string,
+  sessionId: string,
+  file: File,
+): Promise<VoiceImageAttachment> {
+  const form = new FormData();
+  form.append("file", file);
+  return apiRequest<VoiceImageAttachment>(
+    `/api/v1/conversations/${conversationId}/voice/session/${encodeURIComponent(sessionId)}/images`,
+    { method: "POST", body: form },
+  );
+}
+
+export function removeVoiceImage(
+  conversationId: string,
+  sessionId: string,
+  imageId: string,
+): Promise<void> {
+  return apiRequest<void>(
+    `/api/v1/conversations/${conversationId}/voice/session/${encodeURIComponent(sessionId)}/images/${imageId}`,
     { method: "DELETE" },
   );
 }

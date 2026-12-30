@@ -9,6 +9,7 @@ import {
   Language,
   MemoryFiles,
   ResearchEvent,
+  VoiceImageAttachment,
   WebCitation,
   WebSearchCandidate,
   clearMemoryFile,
@@ -21,6 +22,7 @@ import {
   getConversations,
   getMemoryFiles,
   endVoiceSession,
+  removeVoiceImage as removeVoiceImageRequest,
   login,
   logout,
   refreshSession,
@@ -28,6 +30,7 @@ import {
   retryDocument,
   sendConversationMessage,
   uploadConversationImage,
+  uploadVoiceImage,
   uploadDocument,
 } from "./api/client";
 
@@ -134,6 +137,11 @@ const copy = {
     retryVoice: "Try again",
     closeVoice: "Close",
     voicePrivacy: "Questions sent to the assistant are saved as chat text. This app does not store raw microphone audio.",
+    voiceAddPhoto: "Add photo",
+    voiceUploadingPhoto: "Adding photo…",
+    voiceRemovePhoto: "Remove photo",
+    voicePhotoHint: "The photo stays private and is checked by the app's leaf-screening service.",
+    voicePhotoLimit: "Up to three JPEG, PNG, or WebP photos, 10 MB each.",
   },
   ur: {
     eyebrow: "آپ کا زرعی معاون",
@@ -237,6 +245,11 @@ const copy = {
     retryVoice: "دوبارہ کوشش کریں",
     closeVoice: "بند کریں",
     voicePrivacy: "معاون کو بھیجے گئے سوالات گفتگو کے متن کے طور پر محفوظ ہوتے ہیں۔ ایپ مائیکروفون کی اصل آڈیو محفوظ نہیں کرتی۔",
+    voiceAddPhoto: "تصویر شامل کریں",
+    voiceUploadingPhoto: "تصویر شامل ہو رہی ہے…",
+    voiceRemovePhoto: "تصویر ہٹائیں",
+    voicePhotoHint: "تصویر نجی رہے گی اور ایپ کی پتے کی جانچ سروس میں جائے گی۔",
+    voicePhotoLimit: "تین تک JPEG، PNG یا WebP تصاویر، ہر ایک 10 MB تک۔",
   },
 } satisfies Record<Language, Record<string, string>>;
 
@@ -432,6 +445,8 @@ function ChatWorkspace({
   const [voiceLevel, setVoiceLevel] = useState(0);
   const [voiceError, setVoiceError] = useState("");
   const [voiceCaptions, setVoiceCaptions] = useState<{ user: string; assistant: string }>({ user: "", assistant: "" });
+  const [voiceImages, setVoiceImages] = useState<VoicePhoto[]>([]);
+  const [uploadingVoiceImage, setUploadingVoiceImage] = useState(false);
   const [loading, setLoading] = useState(true);
   const [sending, setSending] = useState(false);
   const [error, setError] = useState("");
@@ -444,6 +459,7 @@ function ChatWorkspace({
   const messageEnd = useRef<HTMLDivElement>(null);
   const documentInput = useRef<HTMLInputElement>(null);
   const imageInput = useRef<HTMLInputElement>(null);
+  const voiceImageInput = useRef<HTMLInputElement>(null);
   const voiceConnection = useRef<VoiceConnection | null>(null);
   const voiceAttempt = useRef(0);
 
@@ -612,6 +628,57 @@ function ChatWorkspace({
     await Promise.all(images.map((image) => deleteDocument(image.id).catch(() => undefined)));
   }
 
+  function clearVoiceImages() {
+    setVoiceImages((items) => {
+      items.forEach((image) => URL.revokeObjectURL(image.previewUrl));
+      return [];
+    });
+  }
+
+  async function handleVoiceImageSelection(event: ChangeEvent<HTMLInputElement>) {
+    const files = Array.from(event.currentTarget.files || []);
+    event.currentTarget.value = "";
+    const sessionId = voiceConnection.current?.sessionId;
+    if (!files.length || !activeId || !sessionId) return;
+    if (files.length > 3 - voiceImages.length) {
+      setVoiceError(text.voicePhotoLimit);
+      return;
+    }
+    const allowedExtensions = /\.(jpe?g|png|webp)$/i;
+    for (const file of files) {
+      if (!(file.type === "image/jpeg" || file.type === "image/png" || file.type === "image/webp" || (!file.type && allowedExtensions.test(file.name))) || file.size <= 0 || file.size > 10_000_000) {
+        setVoiceError(text.voicePhotoLimit);
+        return;
+      }
+    }
+    setUploadingVoiceImage(true);
+    setVoiceError("");
+    try {
+      for (const file of files) {
+        const attachment = await uploadVoiceImage(activeId, sessionId, file);
+        setVoiceImages((items) => [...items, { ...attachment, previewUrl: URL.createObjectURL(file) }]);
+      }
+    } catch (cause) {
+      setVoiceError(cause instanceof Error ? cause.message : text.voiceError);
+    } finally {
+      setUploadingVoiceImage(false);
+    }
+  }
+
+  async function removeVoiceImage(image: VoicePhoto) {
+    const sessionId = voiceConnection.current?.sessionId;
+    if (!activeId || !sessionId) return;
+    try {
+      await removeVoiceImageRequest(activeId, sessionId, image.id);
+      URL.revokeObjectURL(image.previewUrl);
+      setVoiceImages((items) => items
+        .filter((item) => item.id !== image.id)
+        .map((item, index) => ({ ...item, attachment_number: index + 1 })));
+    } catch (cause) {
+      setVoiceError(cause instanceof Error ? cause.message : text.voiceError);
+    }
+  }
+
   function releaseVoiceConnection(connection: VoiceConnection) {
     if (voiceConnection.current === connection) voiceConnection.current = null;
     if (connection.animationFrame) cancelAnimationFrame(connection.animationFrame);
@@ -633,6 +700,7 @@ function ChatWorkspace({
     setVoiceError("");
     setVoiceMuted(false);
     setVoiceCaptions({ user: "", assistant: "" });
+    clearVoiceImages();
 
     if (!navigator.mediaDevices?.getUserMedia) {
       setVoiceError(text.voiceSecureContext);
@@ -734,6 +802,7 @@ function ChatWorkspace({
           releaseVoiceConnection(connection!);
           setVoiceState("idle");
           setVoicePanelOpen(false);
+          clearVoiceImages();
           if (activeId) {
             void getConversationMessages(activeId).then(setMessages).catch(() => undefined);
             void getConversations().then(setConversations).catch(() => undefined);
@@ -817,6 +886,7 @@ function ChatWorkspace({
     releaseVoiceConnection(connection);
     setVoiceState("idle");
     setVoicePanelOpen(false);
+    clearVoiceImages();
     if (activeId) {
       const [history, latestConversations] = await Promise.all([
         getConversationMessages(activeId).catch(() => null),
@@ -980,6 +1050,14 @@ function ChatWorkspace({
             multiple
             onChange={handleImageSelection}
           />
+          <input
+            ref={voiceImageInput}
+            className="visually-hidden"
+            type="file"
+            accept="image/jpeg,image/png,image/webp,.jpg,.jpeg,.png,.webp"
+            multiple
+            onChange={handleVoiceImageSelection}
+          />
           {error && <p className="error-banner chat-error" role="alert">{error}</p>}
           {uploadNotice && <p className="success-banner chat-error">{uploadNotice}</p>}
           {tab === "chat" ? (
@@ -1066,12 +1144,17 @@ function ChatWorkspace({
               muted={voiceMuted}
               level={voiceLevel}
               captions={voiceCaptions}
+              images={voiceImages}
+              canAddPhoto={voiceState !== "connecting" && voiceState !== "closing" && Boolean(voiceConnection.current?.sessionId)}
+              uploadingPhoto={uploadingVoiceImage}
               error={voiceError}
               text={text}
               onMute={toggleVoiceMute}
               onEnd={() => void stopVoiceSession()}
               onRetry={() => void startVoiceSession()}
               onClose={() => void stopVoiceSession()}
+              onAddPhoto={() => voiceImageInput.current?.click()}
+              onRemovePhoto={(image) => void removeVoiceImage(image)}
             />
           )}
         </main>
@@ -1081,6 +1164,7 @@ function ChatWorkspace({
 }
 
 type PendingImage = ImageAttachment & { previewUrl: string };
+type VoicePhoto = VoiceImageAttachment & { previewUrl: string };
 type VoiceCallState = "idle" | "connecting" | "listening" | "thinking" | "speaking" | "closing" | "error";
 
 interface VoiceConnection {
@@ -1117,23 +1201,33 @@ function VoiceCallPanel({
   muted,
   level,
   captions,
+  images,
+  canAddPhoto,
+  uploadingPhoto,
   error,
   text,
   onMute,
   onEnd,
   onRetry,
   onClose,
+  onAddPhoto,
+  onRemovePhoto,
 }: {
   state: VoiceCallState;
   muted: boolean;
   level: number;
   captions: { user: string; assistant: string };
+  images: VoicePhoto[];
+  canAddPhoto: boolean;
+  uploadingPhoto: boolean;
   error: string;
   text: (typeof copy)[Language];
   onMute: () => void;
   onEnd: () => void;
   onRetry: () => void;
   onClose: () => void;
+  onAddPhoto: () => void;
+  onRemovePhoto: (image: VoicePhoto) => void;
 }) {
   const status = state === "connecting" ? text.voiceConnecting
     : state === "thinking" ? text.voiceThinking
@@ -1159,6 +1253,29 @@ function VoiceCallPanel({
           {captions.user && <p><strong>{text.caller}:</strong> {captions.user}</p>}
           {captions.assistant && <p><strong>{text.assistant}:</strong> {captions.assistant}</p>}
           {!captions.user && !captions.assistant && <p>{text.voiceListening}</p>}
+        </div>
+        <div className="voice-photo-section">
+          <button
+            className="voice-photo-button"
+            type="button"
+            onClick={onAddPhoto}
+            disabled={!canAddPhoto || uploadingPhoto || state === "error"}
+            aria-label={text.voiceAddPhoto}
+          >
+            <span aria-hidden="true">{uploadingPhoto ? "…" : "▧"}</span> {uploadingPhoto ? text.voiceUploadingPhoto : text.voiceAddPhoto}
+          </button>
+          <p>{text.voicePhotoHint}</p>
+          {images.length > 0 && (
+            <div className="voice-photo-grid">
+              {images.map((image) => (
+                <figure className="voice-photo-preview" key={image.id}>
+                  <img src={image.previewUrl} alt={`${image.attachment_number}. ${image.filename}`} />
+                  <figcaption>{image.attachment_number}. {image.filename}</figcaption>
+                  <button type="button" onClick={() => onRemovePhoto(image)} aria-label={`${text.voiceRemovePhoto}: ${image.filename}`}>×</button>
+                </figure>
+              ))}
+            </div>
+          )}
         </div>
         <div className="voice-controls">
           {state === "error" ? (

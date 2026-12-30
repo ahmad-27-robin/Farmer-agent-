@@ -39,12 +39,13 @@ The mobile-first chat supports photo preview/removal, streamed screening progres
 
 - The chat **Talk** action uses browser WebRTC with the GPT-Live model configured by `OPENAI_LIVE_MODEL` (default `gpt-live-1.2`). FastAPI creates sessions with the existing server-side `OPENAI_API_KEY`; no OpenAI key is sent to the browser.
 - A Live sideband channel handles the `ask_farmer_assistant` function. Each call revalidates the user's auth session and conversation, then passes the transcript through the existing FarmerAgent and tenant-scoped services. Voice user messages are persisted as text with `input_type='voice'`; this application does not store microphone audio.
+- During a call, the **Add photo** action accepts up to three JPEG/PNG/WebP photos. The backend keeps server-bound photo references, gives the model only 1-based indices, routes image bytes through the private VisionServiceClient, links used photos and diagnoses to voice messages, and removes unused uploads when the call ends.
 - Active sideband connections are held in API-process memory. Local development uses one FastAPI worker. For multi-worker deployment, add session affinity or move active session ownership to a shared control service before scaling.
 - Phone microphone access requires HTTPS; localhost works for desktop browser development. The OpenAI project must have access to the configured Live model.
 
 ## Validation status
 
-- After the voice work, `docker compose config --quiet`, `alembic check`, Python compile, full `pytest` (40 passed), and frontend `npm run build` passed. The Live session/tool flow is covered with mocked tests; a real provider session still needs an enabled Live model and a user microphone/browser test.
+- After voice-photo integration, `docker compose config --quiet`, `alembic check`, Python compile, full `pytest` (42 passed), and frontend `npm run build` passed. The Live session/tool flow is covered with mocked tests; a real provider session still needs an enabled Live model and a user microphone/browser test.
 - The sideband reader uses the SDK's reconnecting async iterator with an extended WebSocket ping timeout. Recoverable 1011 keepalive disconnects retry automatically before the session reports a terminal failure.
 - Keep weather out of assistant tools and scope. Preserve the OCR-needed status for scanned documents.
 

@@ -1,3 +1,5 @@
+import uuid
+
 from pydantic import BaseModel, ConfigDict, Field
 
 
@@ -14,3 +16,10 @@ class VoiceSessionEndResponse(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     status: str
+
+
+class VoiceImageAttachmentResponse(BaseModel):
+    id: uuid.UUID
+    filename: str
+    content_type: str
+    attachment_number: int

@@ -9,12 +9,15 @@ from httpx import AsyncClient
 from sqlalchemy import select
 
 from app.api.v1.endpoints import voice as voice_endpoint
+from app.agent.memory_tools import AttachedLeafImage, CompletedLeafDiagnosis
 from app.core.config import settings
 from app.core.security import decode_access_token
 from app.db.session import AsyncSessionFactory
 from app.models.messaging import Message
+from app.schemas.vision import VisionCandidate, VisionPrediction
 from app.services import conversations as conversation_service
 from app.services.auth import AuthContext
+from app.services.document_storage import document_storage
 from app.services.memory import memory_file_store
 from app.services import voice_sessions as voice_module
 from app.services.voice_sessions import (
@@ -163,6 +166,133 @@ async def test_voice_tool_cannot_use_another_users_conversation(
 
 
 @pytest.mark.asyncio
+async def test_voice_photo_is_private_until_attached_to_a_voice_turn_and_then_persisted(
+    client: AsyncClient,
+    created_accounts: dict[str, list[uuid.UUID]],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:
+    headers, conversation_id, account_data = await _account(client, created_accounts, "voice-photo")
+    monkeypatch.setattr(memory_file_store, "root", tmp_path / "memory")
+    monkeypatch.setattr(document_storage, "root", tmp_path / "uploads")
+    monkeypatch.setattr(conversation_service, "ensure_agent_configured", lambda: None)
+    claims = decode_access_token(account_data["access_token"])
+    session_id = "live_voice_photo_test"
+    active = ActiveVoiceSession(
+        session_id=session_id,
+        tenant_id=uuid.UUID(account_data["tenant"]["id"]),
+        user_id=uuid.UUID(account_data["user"]["id"]),
+        auth_session_id=uuid.UUID(claims["sid"]),
+        conversation_id=uuid.UUID(conversation_id),
+        language="en",
+    )
+    voice_session_manager._sessions[session_id] = active
+
+    async def fake_agent(*, input_text, snapshot, language, context):
+        assert len(context.image_attachments) == 1
+        assert "leaf.png" in input_text
+        prediction = VisionPrediction(
+            status="screened",
+            crop_label="Apple",
+            crop_confidence=0.88,
+            crop_candidates=[VisionCandidate(label="Apple", score=0.88)],
+            condition_candidates=[VisionCandidate(label="Apple scab", score=0.71)],
+            crop_detector="original",
+            crop_model_used="Apple",
+            model_repository="ixrbhii/multicrop-disease-models",
+            model_revision="ac1536cdd3290ba5ab3b6d9c8149638500434e52",
+            message="Visual screening candidates only.",
+            inference_ms=10,
+        )
+        context.vision_diagnoses.append(
+            CompletedLeafDiagnosis(image=context.image_attachments[0], prediction=prediction)
+        )
+        return "The screening estimate is Apple scab, not a confirmed diagnosis."
+
+    monkeypatch.setattr(conversation_service, "run_farmer_agent", fake_agent)
+    try:
+        uploaded = await client.post(
+            f"/api/v1/conversations/{conversation_id}/voice/session/{session_id}/images",
+            headers=headers,
+            files={"file": ("leaf.png", b"\x89PNG\r\n\x1a\nmock leaf", "image/png")},
+        )
+        assert uploaded.status_code == 201, uploaded.text
+        image_id = uploaded.json()["id"]
+        assert uploaded.json()["attachment_number"] == 1
+
+        output = await voice_session_manager._execute_function(
+            active,
+            {
+                "name": "ask_farmer_assistant",
+                "arguments": json.dumps(
+                    {"query": "What is wrong with this leaf?", "attachment_numbers": [1]}
+                ),
+            },
+        )
+        assert "Apple scab" in json.loads(output)["answer"]
+
+        history = await client.get(
+            f"/api/v1/conversations/{conversation_id}/messages", headers=headers
+        )
+        assert history.status_code == 200
+        assert history.json()[0]["input_type"] == "voice"
+        assert history.json()[0]["attachments"][0]["id"] == image_id
+        assert history.json()[1]["image_diagnoses"][0]["document_id"] == image_id
+
+        removed = await client.delete(
+            f"/api/v1/conversations/{conversation_id}/voice/session/{session_id}/images/{image_id}",
+            headers=headers,
+        )
+        assert removed.status_code == 204
+        assert document_storage._path(
+            f"{account_data['tenant']['id']}/{image_id}/{image_id}.png"
+        ).exists()
+    finally:
+        voice_session_manager._sessions.pop(session_id, None)
+
+
+@pytest.mark.asyncio
+async def test_unused_voice_photo_is_deleted_when_the_voice_session_closes(
+    client: AsyncClient,
+    created_accounts: dict[str, list[uuid.UUID]],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:
+    headers, conversation_id, account_data = await _account(client, created_accounts, "voice-photo-cleanup")
+    monkeypatch.setattr(document_storage, "root", tmp_path / "uploads")
+    claims = decode_access_token(account_data["access_token"])
+    active = ActiveVoiceSession(
+        session_id="live_cleanup_test",
+        tenant_id=uuid.UUID(account_data["tenant"]["id"]),
+        user_id=uuid.UUID(account_data["user"]["id"]),
+        auth_session_id=uuid.UUID(claims["sid"]),
+        conversation_id=uuid.UUID(conversation_id),
+        language="en",
+    )
+    voice_session_manager._sessions[active.session_id] = active
+    try:
+        uploaded = await client.post(
+            f"/api/v1/conversations/{conversation_id}/voice/session/{active.session_id}/images",
+            headers=headers,
+            files={"file": ("leaf.png", b"\x89PNG\r\n\x1a\nmock leaf", "image/png")},
+        )
+        assert uploaded.status_code == 201, uploaded.text
+        image_id = uploaded.json()["id"]
+        path = document_storage._path(
+            f"{account_data['tenant']['id']}/{image_id}/{image_id}.png"
+        )
+        assert path.exists()
+
+        await voice_session_manager._cleanup_unattached_images(active)
+        assert not path.exists()
+        assert active.images == []
+        absent = await client.get(f"/api/v1/documents/{image_id}", headers=headers)
+        assert absent.status_code == 404
+    finally:
+        voice_session_manager._sessions.pop(active.session_id, None)
+
+
+@pytest.mark.asyncio
 async def test_voice_session_end_rejects_foreign_owner() -> None:
     context_owner = uuid.uuid4()
     active = ActiveVoiceSession(
@@ -286,7 +416,7 @@ def test_live_session_config_delegates_farming_work_to_existing_backend() -> Non
     assert config["model"]
     assert delegation["type"] == "responses"
     assert tool["name"] == "ask_farmer_assistant"
-    assert tool["parameters"]["required"] == ["query"]
+    assert tool["parameters"]["required"] == ["query", "attachment_numbers"]
     assert tool["parameters"]["additionalProperties"] is False
     assert "Urdu" in config["instructions"]
 
