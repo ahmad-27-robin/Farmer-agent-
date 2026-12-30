@@ -30,6 +30,10 @@ class Settings(BaseSettings):
     embedding_model: str = "text-embedding-3-small"
     max_document_upload_bytes: int = 15_000_000
     document_worker_poll_seconds: float = 2.0
+    vision_api_url: str = "http://127.0.0.1:8101"
+    vision_service_token: SecretStr = SecretStr("local-dev-vision-token-change-before-deploy")
+    vision_service_timeout_seconds: float = 180.0
+    max_leaf_image_bytes: int = 10_000_000
 
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
@@ -39,6 +43,9 @@ class Settings(BaseSettings):
             secret = self.jwt_secret_key.get_secret_value()
             if secret.startswith("dev-only-") or len(secret) < 32:
                 raise ValueError("Set a unique JWT_SECRET_KEY of at least 32 characters in production")
+            vision_secret = self.vision_service_token.get_secret_value()
+            if vision_secret.startswith("local-dev-") or len(vision_secret) < 32:
+                raise ValueError("Set a unique VISION_SERVICE_TOKEN of at least 32 characters in production")
         return self
 
     @property

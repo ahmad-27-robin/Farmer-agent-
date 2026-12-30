@@ -5,6 +5,7 @@ from app.models.documents import Document, DocumentChunk
 from app.models.farm import CropRecord, Farm, FarmEvent, Field
 from app.models.jobs import BackgroundJob
 from app.models.messaging import Conversation, Message, MessageSource
+from app.models.vision import ImageDiagnosis, MessageAttachment
 
 __all__ = [
     "BackgroundJob",
@@ -17,6 +18,8 @@ __all__ = [
     "Field",
     "Message",
     "MessageSource",
+    "MessageAttachment",
+    "ImageDiagnosis",
     "Tenant",
     "TenantMembership",
     "User",

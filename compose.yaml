@@ -16,5 +16,29 @@ services:
       timeout: 5s
       retries: 10
 
+  vision:
+    profiles: ["vision"]
+    build:
+      context: vision_service
+    restart: unless-stopped
+    environment:
+      HF_HOME: /hf-cache
+      HF_MODEL_REPO: ${VISION_MODEL_REPO:-ixrbhii/multicrop-disease-models}
+      HF_MODEL_REVISION: ${VISION_MODEL_REVISION:-ac1536cdd3290ba5ab3b6d9c8149638500434e52}
+      VISION_SERVICE_TOKEN: ${VISION_SERVICE_TOKEN:-local-dev-vision-token-change-before-deploy}
+      VISION_DEVICE: cpu
+      VISION_MODEL_CACHE_SIZE: ${VISION_MODEL_CACHE_SIZE:-2}
+    ports:
+      - "127.0.0.1:${VISION_PORT:-8101}:8101"
+    volumes:
+      - vision_model_cache:/hf-cache
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8101/health', timeout=3)"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+
 volumes:
   postgres_data:
+  vision_model_cache:

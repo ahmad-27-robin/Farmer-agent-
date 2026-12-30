@@ -6,7 +6,7 @@ from pathlib import Path, PurePosixPath
 
 from app.core.config import settings
 
-ALLOWED_EXTENSIONS = {".pdf", ".docx", ".txt", ".md"}
+ALLOWED_EXTENSIONS = {".pdf", ".docx", ".txt", ".md", ".jpg", ".jpeg", ".png", ".webp"}
 
 
 class DocumentStorage:

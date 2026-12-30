@@ -49,6 +49,9 @@ class Message(UUIDPrimaryKeyMixin, Base):
     __tablename__ = "messages"
     __table_args__ = (
         UniqueConstraint("tenant_id", "id", name="uq_messages_tenant_id_id"),
+        UniqueConstraint(
+            "tenant_id", "conversation_id", "id", name="uq_messages_tenant_conversation_id_id"
+        ),
         ForeignKeyConstraint(
             ["tenant_id", "conversation_id"],
             ["conversations.tenant_id", "conversations.id"],

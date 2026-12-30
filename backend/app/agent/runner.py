@@ -4,6 +4,7 @@ from openai import AsyncOpenAI
 from app.agent.instructions import farmer_assistant_instructions, memory_reviewer_instructions
 from app.agent.memory_tools import (
     FarmerAgentContext,
+    diagnose_leaf,
     manage_memory,
     search_conversation_history,
     search_my_documents,
@@ -45,6 +46,7 @@ async def run_farmer_agent(
             manage_memory,
             search_conversation_history,
             search_my_documents,
+            diagnose_leaf,
             web_search,
             web_extract,
         ],

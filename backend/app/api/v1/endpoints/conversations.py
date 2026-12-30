@@ -3,18 +3,20 @@ import json
 import uuid
 from contextlib import suppress
 
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, status
+from fastapi import APIRouter, BackgroundTasks, Depends, File, HTTPException, UploadFile, status
 from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.responses import StreamingResponse
 
 from app.agent.runner import AgentUnavailableError, ensure_agent_configured
 from app.api.dependencies import get_auth_context
+from app.core.config import settings
 from app.db.session import get_db_session
 from app.schemas.conversations import (
     ChatMessageRequest,
     ChatTurnResponse,
     ConversationCreate,
     ConversationResponse,
+    ImageAttachmentResponse,
     MessageResponse,
 )
 from app.services.auth import AuthContext
@@ -26,6 +28,7 @@ from app.services.conversations import (
     list_messages,
     send_message,
 )
+from app.services.documents import DocumentServiceError, upload_leaf_image
 from app.services.memory_review import review_conversation_memory
 
 router = APIRouter(prefix="/conversations", tags=["conversations"])
@@ -62,6 +65,36 @@ async def get_messages(
         return await list_messages(session, context, conversation_id)
     except ConversationServiceError as error:
         _raise_service_error(error)
+
+
+@router.post(
+    "/{conversation_id}/images",
+    response_model=ImageAttachmentResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+async def post_conversation_image(
+    conversation_id: uuid.UUID,
+    file: UploadFile = File(...),
+    context: AuthContext = Depends(get_auth_context),
+    session: AsyncSession = Depends(get_db_session),
+) -> ImageAttachmentResponse:
+    content = await file.read(settings.max_leaf_image_bytes + 1)
+    try:
+        document = await upload_leaf_image(
+            session,
+            context,
+            conversation_id=conversation_id,
+            filename=file.filename or "",
+            content_type=file.content_type,
+            content=content,
+        )
+    except DocumentServiceError as error:
+        raise HTTPException(status_code=error.status_code, detail=error.detail) from error
+    return ImageAttachmentResponse(
+        id=document.id,
+        filename=document.filename,
+        content_type=document.content_type,
+    )
 
 
 @router.post("/{conversation_id}/messages", response_model=ChatTurnResponse)

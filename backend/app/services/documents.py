@@ -26,6 +26,12 @@ _CONTENT_TYPES = {
     ".txt": "text/plain",
     ".md": "text/markdown",
 }
+_IMAGE_CONTENT_TYPES = {
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".png": "image/png",
+    ".webp": "image/webp",
+}
 
 
 class DocumentServiceError(Exception):
@@ -65,6 +71,21 @@ def _validate_bytes(filename: str, content: bytes) -> tuple[str, str]:
         except UnicodeDecodeError as error:
             raise DocumentServiceError(415, "Text documents must use UTF-8 encoding") from error
     return extension, _CONTENT_TYPES[extension]
+
+
+def _validate_image_bytes(filename: str, content: bytes, content_type: str | None) -> tuple[str, str]:
+    extension = PurePosixPath(filename).suffix.lower()
+    normalized_type = _IMAGE_CONTENT_TYPES.get(extension)
+    if not normalized_type or content_type not in {None, "", "application/octet-stream", normalized_type}:
+        raise DocumentServiceError(415, "Upload a JPEG, PNG, or WebP leaf photo")
+    valid_signature = (
+        (extension in {".jpg", ".jpeg"} and content.startswith(b"\xff\xd8\xff"))
+        or (extension == ".png" and content.startswith(b"\x89PNG\r\n\x1a\n"))
+        or (extension == ".webp" and content[:4] == b"RIFF" and content[8:12] == b"WEBP")
+    )
+    if not valid_signature:
+        raise DocumentServiceError(415, "The uploaded image format does not match its file type")
+    return extension, normalized_type
 
 
 async def _ensure_conversation_access(
@@ -155,6 +176,52 @@ async def upload_document(
     return DocumentResponse.model_validate(document)
 
 
+async def upload_leaf_image(
+    session: AsyncSession,
+    context: AuthContext,
+    *,
+    conversation_id: uuid.UUID,
+    filename: str,
+    content_type: str | None,
+    content: bytes,
+) -> DocumentResponse:
+    if not content:
+        raise DocumentServiceError(422, "The image is empty")
+    if len(content) > settings.max_leaf_image_bytes:
+        raise DocumentServiceError(413, "Leaf images must be 10 MB or smaller")
+    await _ensure_conversation_access(session, context, conversation_id)
+    safe_name = _safe_filename(filename)
+    extension, normalized_type = _validate_image_bytes(safe_name, content, content_type)
+    checksum = hashlib.sha256(content).hexdigest()
+    document_id = uuid.uuid4()
+    storage_key = document_storage.new_key(context.tenant_id, document_id, extension)
+    image = Document(
+        id=document_id,
+        tenant_id=context.tenant_id,
+        uploaded_by_user_id=context.user_id,
+        conversation_id=conversation_id,
+        scope="conversation",
+        asset_type="image",
+        filename=safe_name,
+        storage_key=storage_key,
+        content_type=normalized_type,
+        size_bytes=len(content),
+        sha256=checksum,
+        processing_status="ready",
+    )
+    session.add(image)
+    try:
+        await session.flush()
+        await document_storage.save(storage_key, content)
+        await session.commit()
+        await session.refresh(image)
+    except Exception:
+        await session.rollback()
+        await document_storage.delete(storage_key)
+        raise
+    return DocumentResponse.model_validate(image)
+
+
 async def list_library_documents(
     session: AsyncSession, context: AuthContext
 ) -> list[DocumentResponse]:
@@ -203,6 +270,21 @@ async def read_document_file(
         content = await document_storage.read(document.storage_key)
     except FileNotFoundError as error:
         raise DocumentServiceError(404, "The document file is no longer available") from error
+    return document, content
+
+
+async def read_leaf_image(
+    session: AsyncSession,
+    context: AuthContext,
+    document_id: uuid.UUID,
+) -> tuple[Document, bytes]:
+    document = await get_document(session, context, document_id)
+    if document.asset_type != "image" or document.scope != "conversation":
+        raise DocumentServiceError(404, "Leaf image not found")
+    try:
+        content = await document_storage.read(document.storage_key)
+    except FileNotFoundError as error:
+        raise DocumentServiceError(404, "The leaf image file is no longer available") from error
     return document, content
 
 

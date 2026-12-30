@@ -11,7 +11,6 @@ from sqlalchemy import (
     Index,
     Integer,
     literal_column,
-    literal_column,
     String,
     Text,
     UniqueConstraint,
@@ -30,6 +29,7 @@ class Document(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     __tablename__ = "documents"
     __table_args__ = (
         UniqueConstraint("tenant_id", "id", name="uq_documents_tenant_id_id"),
+        UniqueConstraint("tenant_id", "conversation_id", "id", name="uq_documents_tenant_conversation_id_id"),
         UniqueConstraint("tenant_id", "storage_key", name="uq_documents_tenant_storage_key"),
         ForeignKeyConstraint(
             ["tenant_id", "uploaded_by_user_id"],
@@ -44,6 +44,11 @@ class Document(UUIDPrimaryKeyMixin, TimestampMixin, Base):
             name="fk_documents_conversation_same_tenant",
         ),
         CheckConstraint("scope IN ('conversation', 'library')", name="valid_scope"),
+        CheckConstraint("asset_type IN ('document', 'image')", name="valid_asset_type"),
+        CheckConstraint(
+            "asset_type = 'document' OR scope = 'conversation'",
+            name="image_must_be_conversation_scoped",
+        ),
         CheckConstraint(
             "(scope = 'conversation' AND conversation_id IS NOT NULL) OR "
             "(scope = 'library' AND conversation_id IS NULL)",
@@ -63,6 +68,7 @@ class Document(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     uploaded_by_user_id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), nullable=False)
     conversation_id: Mapped[uuid.UUID | None] = mapped_column(Uuid(as_uuid=True))
     scope: Mapped[str] = mapped_column(String(16), nullable=False)
+    asset_type: Mapped[str] = mapped_column(String(16), nullable=False, server_default="document")
     filename: Mapped[str] = mapped_column(String(500), nullable=False)
     storage_key: Mapped[str] = mapped_column(String(1000), nullable=False)
     content_type: Mapped[str] = mapped_column(String(160), nullable=False)
@@ -89,13 +95,6 @@ class DocumentChunk(UUIDPrimaryKeyMixin, Base):
         Index(
             "ix_document_chunks_content_fts",
             func.to_tsvector(literal_column("'simple'"), literal_column("content")),
-            postgresql_using="gin",
-        ),
-        Index(
-            "ix_document_chunks_content_fts",
-            func.to_tsvector(
-                literal_column("'simple'"), literal_column("content")
-            ),
             postgresql_using="gin",
         ),
         Index(

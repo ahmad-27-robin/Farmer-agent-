@@ -4,6 +4,8 @@ import {
   ChatMessage,
   Conversation,
   FarmerDocument,
+  ImageAttachment,
+  ImageDiagnosis,
   Language,
   MemoryFiles,
   ResearchEvent,
@@ -23,6 +25,7 @@ import {
   register,
   retryDocument,
   sendConversationMessage,
+  uploadConversationImage,
   uploadDocument,
 } from "./api/client";
 
@@ -96,6 +99,20 @@ const copy = {
     downloadOriginal: "Open original document",
     documentSearch: "Searching your saved documents",
     documentEmpty: "No relevant passages found in your documents.",
+    attachPhoto: "Add leaf photo",
+    attachDocument: "Add document",
+    uploadingPhoto: "Uploading photo…",
+    removePhoto: "Remove photo",
+    photoLimit: "Attach up to three JPEG, PNG, or WebP photos (10 MB each).",
+    identifyCrop: "Identifying crop and screening leaf…",
+    screeningComplete: "Leaf screening returned",
+    cropEstimate: "Crop estimate",
+    cropCandidates: "Crop candidates",
+    conditionCandidates: "Condition candidates",
+    modelScore: "Model score (not calibrated certainty)",
+    screeningStatus: "Screening status",
+    modelDetails: "Model details",
+    diagnosisUncertain: "Treat this as a screening estimate, not a confirmed diagnosis.",
   },
   ur: {
     eyebrow: "آپ کا زرعی معاون",
@@ -166,6 +183,20 @@ const copy = {
     downloadOriginal: "اصل دستاویز کھولیں",
     documentSearch: "آپ کی محفوظ دستاویزات تلاش ہو رہی ہیں",
     documentEmpty: "دستاویزات میں متعلقہ متن نہیں ملا۔",
+    attachPhoto: "پتے کی تصویر شامل کریں",
+    attachDocument: "دستاویز شامل کریں",
+    uploadingPhoto: "تصویر اپ لوڈ ہو رہی ہے…",
+    removePhoto: "تصویر ہٹائیں",
+    photoLimit: "تین JPEG، PNG یا WebP تصاویر شامل کریں (ہر ایک زیادہ سے زیادہ 10 MB)۔",
+    identifyCrop: "فصل کی شناخت اور پتے کی جانچ جاری ہے…",
+    screeningComplete: "پتے کی جانچ مکمل ہوئی",
+    cropEstimate: "فصل کا اندازہ",
+    cropCandidates: "ممکنہ فصلیں",
+    conditionCandidates: "ممکنہ حالتیں",
+    modelScore: "ماڈل اسکور (تصدیق شدہ یقین نہیں)",
+    screeningStatus: "جانچ کی کیفیت",
+    modelDetails: "ماڈل کی تفصیل",
+    diagnosisUncertain: "اسے ابتدائی جانچ سمجھیں، تصدیق شدہ تشخیص نہیں۔",
   },
 } satisfies Record<Language, Record<string, string>>;
 
@@ -354,16 +385,19 @@ function ChatWorkspace({
   const [memory, setMemory] = useState<MemoryFiles | null>(null);
   const [documents, setDocuments] = useState<FarmerDocument[]>([]);
   const [draft, setDraft] = useState("");
+  const [pendingImages, setPendingImages] = useState<PendingImage[]>([]);
   const [loading, setLoading] = useState(true);
   const [sending, setSending] = useState(false);
   const [error, setError] = useState("");
   const [activeMemoryLoad, setActiveMemoryLoad] = useState(false);
   const [documentsLoading, setDocumentsLoading] = useState(false);
   const [uploading, setUploading] = useState(false);
+  const [uploadingPhotos, setUploadingPhotos] = useState(false);
   const [uploadNotice, setUploadNotice] = useState("");
   const [researchActivity, setResearchActivity] = useState<ResearchActivity[]>([]);
   const messageEnd = useRef<HTMLDivElement>(null);
   const documentInput = useRef<HTMLInputElement>(null);
+  const imageInput = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
     let active = true;
@@ -423,6 +457,7 @@ function ChatWorkspace({
   async function startNewConversation() {
     setError("");
     try {
+      await discardPendingImages();
       const created = await createConversation();
       setConversations((items) => [created, ...items]);
       setActiveId(created.id);
@@ -436,17 +471,25 @@ function ChatWorkspace({
   async function submitMessage(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const content = draft.trim();
-    if (!content || !activeId || sending) return;
+    if ((!content && pendingImages.length === 0) || !activeId || sending || uploadingPhotos) return;
     setSending(true);
     setError("");
     setResearchActivity([]);
     setDraft("");
     try {
-      const turn = await sendConversationMessage(activeId, content, language, (event) => {
+      const turn = await sendConversationMessage(
+        activeId,
+        content,
+        language,
+        pendingImages.map((image) => image.id),
+        (event) => {
         setResearchActivity((items) => updateResearchActivity(items, event));
-      });
+        },
+      );
       setMessages((items) => [...items, turn.user_message, turn.assistant_message]);
       setConversations((items) => items.map((item) => item.id === activeId ? turn.conversation : item));
+      pendingImages.forEach((image) => URL.revokeObjectURL(image.previewUrl));
+      setPendingImages([]);
       setResearchActivity([]);
     } catch (cause) {
       setDraft(content);
@@ -454,6 +497,60 @@ function ChatWorkspace({
     } finally {
       setSending(false);
     }
+  }
+
+  async function handleImageSelection(event: ChangeEvent<HTMLInputElement>) {
+    const files = Array.from(event.currentTarget.files || []);
+    event.currentTarget.value = "";
+    if (!files.length || !activeId) return;
+    const remaining = 3 - pendingImages.length;
+    if (files.length > remaining) {
+      setError(text.photoLimit);
+      return;
+    }
+    const allowedExtensions = /\.(jpe?g|png|webp)$/i;
+    for (const file of files) {
+      if (!(file.type === "image/jpeg" || file.type === "image/png" || file.type === "image/webp" || (!file.type && allowedExtensions.test(file.name)))) {
+        setError(text.photoLimit);
+        return;
+      }
+      if (file.size <= 0 || file.size > 10_000_000) {
+        setError(text.photoLimit);
+        return;
+      }
+    }
+    setUploadingPhotos(true);
+    setError("");
+    try {
+      for (const file of files) {
+        const attachment = await uploadConversationImage(activeId, file);
+        setPendingImages((items) => [
+          ...items,
+          { ...attachment, previewUrl: URL.createObjectURL(file) },
+        ]);
+      }
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : text.error);
+    } finally {
+      setUploadingPhotos(false);
+    }
+  }
+
+  async function removePendingImage(image: PendingImage) {
+    setPendingImages((items) => items.filter((item) => item.id !== image.id));
+    URL.revokeObjectURL(image.previewUrl);
+    try {
+      await deleteDocument(image.id);
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : text.error);
+    }
+  }
+
+  async function discardPendingImages() {
+    const images = pendingImages;
+    setPendingImages([]);
+    images.forEach((image) => URL.revokeObjectURL(image.previewUrl));
+    await Promise.all(images.map((image) => deleteDocument(image.id).catch(() => undefined)));
   }
 
   async function showMemory() {
@@ -562,7 +659,7 @@ function ChatWorkspace({
 
       <div className="chat-layout">
         <aside className="chat-sidebar">
-          <button className="new-chat-button" type="button" onClick={startNewConversation}>＋ {text.newChat}</button>
+          <button className="new-chat-button" type="button" onClick={startNewConversation} disabled={sending || uploadingPhotos}>＋ {text.newChat}</button>
           <div className="sidebar-tabs">
             <button className={tab === "chat" ? "selected" : ""} type="button" onClick={() => setTab("chat")}>{text.chat}</button>
             <button className={tab === "memory" ? "selected" : ""} type="button" onClick={showMemory}>{text.memory}</button>
@@ -575,7 +672,8 @@ function ChatWorkspace({
                 key={conversation.id}
                 className={`conversation-item ${activeId === conversation.id && tab === "chat" ? "active" : ""}`}
                 type="button"
-                onClick={() => { setActiveId(conversation.id); setTab("chat"); }}
+                onClick={() => { void discardPendingImages(); setActiveId(conversation.id); setTab("chat"); }}
+                disabled={sending || uploadingPhotos}
               >
                 <span aria-hidden="true">◌</span>
                 <span>{conversation.title || text.newChat}</span>
@@ -591,6 +689,14 @@ function ChatWorkspace({
             type="file"
             accept=".pdf,.docx,.txt,.md,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document,text/plain,text/markdown"
             onChange={handleDocumentUpload}
+          />
+          <input
+            ref={imageInput}
+            className="visually-hidden"
+            type="file"
+            accept="image/jpeg,image/png,image/webp,.jpg,.jpeg,.png,.webp"
+            multiple
+            onChange={handleImageSelection}
           />
           {error && <p className="error-banner chat-error" role="alert">{error}</p>}
           {uploadNotice && <p className="success-banner chat-error">{uploadNotice}</p>}
@@ -615,7 +721,10 @@ function ChatWorkspace({
                 <div ref={messageEnd} />
               </div>
               <form className="chat-composer" onSubmit={submitMessage}>
-                <button className="attach-button" type="button" onClick={() => documentInput.current?.click()} disabled={uploading} aria-label={text.uploadDocument} title={text.uploadDocument}>
+                <button className="attach-button" type="button" onClick={() => imageInput.current?.click()} disabled={uploadingPhotos || sending || !activeId} aria-label={text.attachPhoto} title={text.attachPhoto}>
+                  {uploadingPhotos ? "…" : "▧"}
+                </button>
+                <button className="attach-button document-attach-button" type="button" onClick={() => documentInput.current?.click()} disabled={uploading || sending} aria-label={text.attachDocument} title={text.attachDocument}>
                   {uploading ? "…" : "＋"}
                 </button>
                 <textarea
@@ -628,8 +737,20 @@ function ChatWorkspace({
                   aria-label={text.placeholder}
                   disabled={sending || !activeId}
                 />
-                <button className="send-button" type="submit" disabled={sending || !draft.trim() || !activeId}>{text.send}</button>
+                <button className="send-button" type="submit" disabled={sending || uploadingPhotos || (!draft.trim() && pendingImages.length === 0) || !activeId}>{text.send}</button>
               </form>
+              {pendingImages.length > 0 && (
+                <div className="pending-images" aria-label={text.attachPhoto}>
+                  {pendingImages.map((image) => (
+                    <figure className="pending-image" key={image.id}>
+                      <img src={image.previewUrl} alt={image.filename} />
+                      <figcaption title={image.filename}>{image.filename}</figcaption>
+                      <button type="button" onClick={() => void removePendingImage(image)} disabled={sending} aria-label={`${text.removePhoto}: ${image.filename}`}>×</button>
+                    </figure>
+                  ))}
+                  <span className="photo-limit-hint">{text.photoLimit}</span>
+                </div>
+              )}
             </section>
           ) : (
             tab === "memory" ? (
@@ -652,6 +773,8 @@ function ChatWorkspace({
   );
 }
 
+type PendingImage = ImageAttachment & { previewUrl: string };
+
 type ResearchActivity =
   | { kind: "search"; query: string }
   | { kind: "document_search"; query: string }
@@ -659,6 +782,9 @@ type ResearchActivity =
   | { kind: "reading"; url: string; title: string }
   | { kind: "context"; source: WebCitation }
   | { kind: "failed"; url: string; message: string }
+  | { kind: "vision_started"; attachmentId: string; filename: string }
+  | { kind: "vision_error"; attachmentId: string; message: string }
+  | { kind: "vision_result"; diagnosis: Extract<ResearchEvent, { type: "vision_result" }>["diagnosis"] }
   | { kind: "error"; message: string };
 
 function updateResearchActivity(items: ResearchActivity[], event: ResearchEvent): ResearchActivity[] {
@@ -672,6 +798,9 @@ function updateResearchActivity(items: ResearchActivity[], event: ResearchEvent)
   if (event.type === "source_failed") {
     return [...items.filter((item) => !(item.kind === "reading" && item.url === event.url)), { kind: "failed", url: event.url, message: event.message }];
   }
+  if (event.type === "vision_started") return [...items, { kind: "vision_started", attachmentId: event.attachment_id, filename: event.filename }];
+  if (event.type === "vision_error") return [...items, { kind: "vision_error", attachmentId: event.attachment_id, message: event.message }];
+  if (event.type === "vision_result") return [...items, { kind: "vision_result", diagnosis: event.diagnosis }];
   if (event.type === "tool_error") return [...items, { kind: "error", message: event.message }];
   return items;
 }
@@ -687,10 +816,48 @@ function MessageBubble({
   language: Language;
   onOpenDocument: (documentId: string, pageNumber?: number | null) => Promise<void>;
 }) {
+  const attachments = message.attachments || [];
+  const attachmentKey = attachments.map((item) => item.id).join(":");
+  const [attachmentUrls, setAttachmentUrls] = useState<Record<string, string>>({});
+
+  useEffect(() => {
+    let active = true;
+    const createdUrls: string[] = [];
+    void Promise.all(attachments.map(async (attachment) => {
+      try {
+        const blob = await downloadDocumentFile(attachment.id);
+        const url = URL.createObjectURL(blob);
+        createdUrls.push(url);
+        if (active) setAttachmentUrls((items) => ({ ...items, [attachment.id]: url }));
+        else URL.revokeObjectURL(url);
+      } catch {
+        // Keep the message readable if its private image is unavailable.
+      }
+    }));
+    return () => {
+      active = false;
+      createdUrls.forEach((url) => URL.revokeObjectURL(url));
+    };
+  // The stable ID key avoids refetching images when message bubbles rerender.
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [attachmentKey]);
+
   return (
     <article className={`message-row ${message.role}`}>
       <div className="message-bubble">
-        <p>{renderCitations(message.content, message.sources || [], onOpenDocument)}</p>
+        {message.content && <p>{renderCitations(message.content, message.sources || [], onOpenDocument)}</p>}
+        {attachments.length > 0 && (
+          <div className="message-image-grid">
+            {attachments.map((attachment) => (
+              <figure className="message-image" key={attachment.id}>
+                {attachmentUrls[attachment.id]
+                  ? <img src={attachmentUrls[attachment.id]} alt={attachment.filename} />
+                  : <span className="message-image-loading">{attachment.filename}</span>}
+                <figcaption>{attachment.filename}</figcaption>
+              </figure>
+            ))}
+          </div>
+        )}
         {message.role === "assistant" && message.sources?.length > 0 && (
           <div className="message-sources">
             <p className="sources-heading">{text.sources}</p>
@@ -713,9 +880,57 @@ function MessageBubble({
             ))}
           </div>
         )}
+        {message.role === "assistant" && (message.image_diagnoses || []).map((diagnosis) => (
+          <ImageDiagnosisCard key={diagnosis.id} diagnosis={diagnosis} text={text} />
+        ))}
       </div>
     </article>
   );
+}
+
+function ImageDiagnosisCard({ diagnosis, text }: { diagnosis: ImageDiagnosis; text: (typeof copy)[Language] }) {
+  const statusLabel = diagnosis.status.replaceAll("_", " ");
+  return (
+    <section className={`diagnosis-card diagnosis-${diagnosis.status}`} aria-label={text.screeningStatus}>
+      <div className="diagnosis-heading">
+        <span className="diagnosis-mark" aria-hidden="true">✳</span>
+        <div>
+          <strong>{text.screeningStatus}: {statusLabel}</strong>
+          <span>{text.diagnosisUncertain}</span>
+        </div>
+      </div>
+      {diagnosis.crop_label && (
+        <p className="diagnosis-estimate"><strong>{text.cropEstimate}:</strong> {diagnosis.crop_label}
+          {diagnosis.crop_confidence !== null && <small>{formatScore(diagnosis.crop_confidence)} · {text.modelScore}</small>}
+        </p>
+      )}
+      {diagnosis.crop_candidates.length > 0 && <CandidateList heading={text.cropCandidates} candidates={diagnosis.crop_candidates} />}
+      {diagnosis.condition_candidates.length > 0 && <CandidateList heading={text.conditionCandidates} candidates={diagnosis.condition_candidates} />}
+      {diagnosis.message && <p className="diagnosis-message">{diagnosis.message}</p>}
+      <details className="diagnosis-metadata">
+        <summary>{text.modelDetails}</summary>
+        <span>{diagnosis.model_repository} · {diagnosis.model_revision}</span>
+        {diagnosis.crop_detector && <span>Detector: {diagnosis.crop_detector}</span>}
+        {diagnosis.crop_model_used && <span>Classifier: {diagnosis.crop_model_used}</span>}
+        {diagnosis.inference_ms !== null && <span>{diagnosis.inference_ms} ms</span>}
+      </details>
+    </section>
+  );
+}
+
+function CandidateList({ heading, candidates }: { heading: string; candidates: ImageDiagnosis["condition_candidates"] }) {
+  return (
+    <div className="diagnosis-candidates">
+      <strong>{heading}</strong>
+      <ul>{candidates.map((candidate, index) => (
+        <li key={`${candidate.label}-${index}`}><span>{candidate.label}</span><span>{formatScore(candidate.score)}</span></li>
+      ))}</ul>
+    </div>
+  );
+}
+
+function formatScore(score: number): string {
+  return `${(score * 100).toFixed(1)}%`;
 }
 
 function formatSourceDate(value: string, language: Language): string {
@@ -787,6 +1002,9 @@ function ResearchActivityPanel({
           </article>
         );
         if (item.kind === "failed") return <p className="activity-line failed" key={`failed-${index}`}>{text.sourceFailed}: <a href={item.url} target="_blank" rel="noreferrer noopener">{item.url}</a> — {item.message}</p>;
+        if (item.kind === "vision_started") return <p className="activity-line" key={`vision-${item.attachmentId}`}><span className="activity-dot searching" />{text.identifyCrop} <strong>{item.filename}</strong></p>;
+        if (item.kind === "vision_error") return <p className="activity-line failed" key={`vision-error-${item.attachmentId}`}>{item.message}</p>;
+        if (item.kind === "vision_result") return <p className="activity-line" key={`vision-result-${item.diagnosis.attachment_id}`}>{text.screeningComplete}: <strong>{item.diagnosis.crop_label || text.screeningStatus}</strong></p>;
         return <p className="activity-line failed" key={`error-${index}`}>{text.searchFailed}: {item.message}</p>;
       })}
     </section>

@@ -8,6 +8,7 @@ from typing import Any, Awaitable, Callable, Literal
 
 from agents import RunContextWrapper, function_tool
 
+from app.integrations.vision_client import VisionServiceClient, VisionServiceError, vision_service_client
 from app.integrations.web_search import (
     MAX_EXTRACT_URLS,
     MAX_SEARCH_RESULTS,
@@ -20,7 +21,9 @@ from app.integrations.web_search import (
 )
 from app.services.memory_store import MemoryEditRequest, MemoryFileStore
 from app.services.document_retrieval import retrieve_document_evidence
+from app.services.document_storage import document_storage
 from app.services.past_conversations import search_past_conversations
+from app.schemas.vision import VisionPrediction
 
 MAX_SEARCH_CALLS = 3
 MAX_EXTRACTED_PAGES = 5
@@ -43,6 +46,21 @@ class WebCitation:
     page_number: int | None = None
 
 
+@dataclass(frozen=True)
+class AttachedLeafImage:
+    document_id: uuid.UUID
+    filename: str
+    content_type: str
+    storage_key: str
+
+
+@dataclass(frozen=True)
+class CompletedLeafDiagnosis:
+    image: AttachedLeafImage
+    prediction: VisionPrediction | None
+    error_message: str | None = None
+
+
 ProgressSink = Callable[[dict[str, Any]], Awaitable[None]]
 
 
@@ -63,6 +81,9 @@ class FarmerAgentContext:
     extracted_content_by_url: dict[str, str] = field(default_factory=dict)
     sources: list[WebCitation] = field(default_factory=list)
     citation_ids_by_key: dict[str, str] = field(default_factory=dict)
+    image_attachments: list[AttachedLeafImage] = field(default_factory=list)
+    vision_client: VisionServiceClient = field(default_factory=lambda: vision_service_client)
+    vision_diagnoses: list[CompletedLeafDiagnosis] = field(default_factory=list)
 
 
 async def _emit(ctx: FarmerAgentContext, event: dict[str, Any]) -> None:
@@ -415,3 +436,44 @@ async def web_extract(
         {"success": bool(extracted), "results": extracted, "failed_results": failed_results},
         ensure_ascii=False,
     )
+
+
+@function_tool
+async def diagnose_leaf(
+    ctx: RunContextWrapper[FarmerAgentContext],
+    attachment_number: int = 1,
+) -> str:
+    """Analyze one leaf photo attached to the current farmer message; attachment_number is 1-based."""
+    context = ctx.context
+    if attachment_number < 1 or attachment_number > len(context.image_attachments):
+        return json.dumps({"status": "failed", "message": "That attached image is not available."})
+
+    image = context.image_attachments[attachment_number - 1]
+    await _emit(
+        context,
+        {"type": "vision_started", "attachment_id": str(image.document_id), "filename": image.filename},
+    )
+    try:
+        image_bytes = await document_storage.read(image.storage_key)
+        prediction = await context.vision_client.predict(
+            filename=image.filename,
+            content_type=image.content_type,
+            image_bytes=image_bytes,
+        )
+    except (OSError, ValueError, VisionServiceError) as error:
+        message = str(error) if isinstance(error, VisionServiceError) else "The uploaded image is no longer available."
+        context.vision_diagnoses.append(
+            CompletedLeafDiagnosis(image=image, prediction=None, error_message=message)
+        )
+        await _emit(
+            context,
+            {"type": "vision_error", "attachment_id": str(image.document_id), "message": message},
+        )
+        return json.dumps({"status": "failed", "message": message}, ensure_ascii=False)
+
+    context.vision_diagnoses.append(CompletedLeafDiagnosis(image=image, prediction=prediction))
+    result = prediction.model_dump(mode="json")
+    result["attachment_id"] = str(image.document_id)
+    result["filename"] = image.filename
+    await _emit(context, {"type": "vision_result", "diagnosis": result})
+    return json.dumps(result, ensure_ascii=False)

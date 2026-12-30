@@ -13,7 +13,11 @@ class DocumentRepository:
     async def list_library(self, tenant_id: uuid.UUID) -> list[Document]:
         result = await self.session.scalars(
             select(Document)
-            .where(Document.tenant_id == tenant_id, Document.scope == "library")
+            .where(
+                Document.tenant_id == tenant_id,
+                Document.scope == "library",
+                Document.asset_type == "document",
+            )
             .order_by(Document.created_at.desc())
             .limit(200)
         )

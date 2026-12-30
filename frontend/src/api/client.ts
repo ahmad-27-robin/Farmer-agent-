@@ -48,6 +48,35 @@ export interface ChatMessage {
   language: Language | null;
   created_at: string;
   sources: WebCitation[];
+  attachments: ImageAttachment[];
+  image_diagnoses: ImageDiagnosis[];
+}
+
+export interface ImageAttachment {
+  id: string;
+  filename: string;
+  content_type: string;
+}
+
+export interface VisionCandidate {
+  label: string;
+  score: number;
+}
+
+export interface ImageDiagnosis {
+  id: string;
+  document_id: string;
+  status: "screened" | "uncertain_crop" | "uncertain_condition" | "unsupported_crop" | "failed";
+  crop_label: string | null;
+  crop_confidence: number | null;
+  crop_candidates: VisionCandidate[];
+  condition_candidates: VisionCandidate[];
+  message: string | null;
+  model_repository: string;
+  model_revision: string;
+  crop_model_used: string | null;
+  crop_detector: string | null;
+  inference_ms: number | null;
 }
 
 export interface WebCitation {
@@ -79,6 +108,12 @@ export type ResearchEvent =
   | { type: "source_context"; source: WebCitation }
   | { type: "source_failed"; url: string; message: string }
   | { type: "tool_error"; tool: string; message: string }
+  | { type: "vision_started"; attachment_id: string; filename: string }
+  | { type: "vision_error"; attachment_id: string; message: string }
+  | {
+      type: "vision_result";
+      diagnosis: Omit<ImageDiagnosis, "id" | "document_id"> & { attachment_id: string; filename: string };
+    }
   | { type: "final"; turn: ChatTurn }
   | { type: "error"; status_code: number; message: string };
 
@@ -244,10 +279,11 @@ export async function sendConversationMessage(
   conversationId: string,
   content: string,
   language: Language,
+  attachmentIds: string[],
   onEvent: (event: ResearchEvent) => void,
 ): Promise<ChatTurn> {
   const path = `/api/v1/conversations/${conversationId}/messages/stream`;
-  const body = JSON.stringify({ content, language });
+  const body = JSON.stringify({ content, language, attachment_ids: attachmentIds });
 
   async function startStream(): Promise<Response> {
     const headers = new Headers({ "Content-Type": "application/json" });
@@ -300,6 +336,15 @@ export async function sendConversationMessage(
   }
   if (!finalTurn) throw new Error("The chat ended before the assistant finished its reply.");
   return finalTurn;
+}
+
+export function uploadConversationImage(conversationId: string, file: File): Promise<ImageAttachment> {
+  const form = new FormData();
+  form.append("file", file);
+  return apiRequest<ImageAttachment>(`/api/v1/conversations/${conversationId}/images`, {
+    method: "POST",
+    body: form,
+  });
 }
 
 export function getMemoryFiles(): Promise<MemoryFiles> {

@@ -42,6 +42,7 @@ async def hybrid_search_chunks(
         .where(
             DocumentChunk.tenant_id == tenant_id,
             Document.tenant_id == tenant_id,
+            Document.asset_type == "document",
             Document.processing_status == "ready",
             scope_filter,
         )
