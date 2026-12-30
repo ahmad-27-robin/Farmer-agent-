@@ -22,6 +22,7 @@ class Settings(BaseSettings):
     memory_storage_dir: Path = Path("data/memory")
     openai_api_key: SecretStr | None = None
     openai_chat_model: str = "gpt-6.3-astra"
+    openai_live_model: str = "gpt-live-1.2"
     memory_review_model: str = "gpt-6.3-astra"
     tavily_api_key: SecretStr | None = None
     tavily_search_country: str | None = None

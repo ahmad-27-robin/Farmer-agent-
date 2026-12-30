@@ -15,35 +15,38 @@ Start by reading this file. The repository contains uncommitted user/project wor
 ## Current app and database
 
 - Project path: `D:\artificial intelligence\farmer-assistant`
-- Docker PostgreSQL + pgvector is running. **Current applied migration is `0004_document_hybrid_search`**; migration `0005_leaf_image_diagnosis` exists but has not been applied. Do not drop/reset the database; it contains an existing user account.
+- Docker PostgreSQL + pgvector is running. **Current applied migration is `0005_leaf_image_diagnosis` (head).** Do not drop/reset the database; it contains an existing user account.
 - RAG is implemented: private library uploads, PDF/DOCX/TXT/Markdown text extraction, page-aware chunking, OpenAI text-embedding-3-small embeddings, pgvector + full-text hybrid retrieval, tenant/scope filters, citations, document status worker, and a mobile document library. Scanned PDFs currently fail with an OCR-needed status; OCR is not implemented.
 - File-based memory is implemented separately from the database. Web research uses Tavily search/extract adapters and a streamed research UI. The `TAVILY_API_KEY` value may be blank; `.env` is secret and must not be read or printed.
-- Auth, conversation history, memory tools/reviewer, RAG, and web research existed before the vision work. Their last full test/build run passed before this vision slice began.
+- Auth, conversation history, memory tools/reviewer, RAG, web research, vision screening, and browser voice are implemented. The existing OCR limitation remains: scanned documents are marked as needing OCR and are not OCR-processed.
 
-## Vision implementation already started — incomplete
+## Vision screening — implemented
 
 Files/changes already present:
 
 - `vision_service/app.py` and `vision_service/model_runtime.py`: internal prediction HTTP endpoint, lazy detector/crop model loading, pinned HF revision, SHA-256 checks from `index.json`, 224 RGB preprocessing, detector routing, and uncertainty statuses.
 - `vision_service/Dockerfile` and `vision_service/requirements.txt`: CPU PyTorch image; model cache intended for a persistent volume.
-- `compose.yaml`: optional `vision` profile, cache volume, localhost-only port `8101`.
-- Main API settings, `VisionServiceClient`, and `VisionPrediction` schema.
-- SQLAlchemy models for `MessageAttachment` and `ImageDiagnosis`; `Document.asset_type` added to the model. Migration 0005 adds the DB constraints/tables.
-- `POST /api/v1/conversations/{conversation_id}/images` stores a private conversation-scoped leaf image.
-- `diagnose_leaf` Agent tool and instruction text are present. `ChatMessageRequest` has an `attachment_ids` field.
+- `compose.yaml`: optional `vision` profile, persistent cache volume, localhost-only port `8101`.
+- Authenticated image upload, up to three JPEG/PNG/WebP attachments, current-turn-only `diagnose_leaf`, diagnosis persistence, and attachment/diagnosis history responses are wired end-to-end.
+- Migration `0005_leaf_image_diagnosis` is applied. It adds `documents.asset_type`, `message_attachments`, and `image_diagnoses`.
+- The vision runtime uses CPU, pinned HF revision `ac1536cdd3290ba5ab3b6d9c8149638500434e52`, index SHA-256 checks, model-card preprocessing, and lazy two-detector/one-crop-classifier loading. The detector and disease abstention thresholds remain initial, uncalibrated thresholds.
+- Exact crop routing was checked against the pinned configs. Aliases include `Castard_apple` → `Custard_apple` and `pomegranate` → `pomrgranet`; Mulberry is variety-only, and added detector crops without disease classifiers return unsupported.
+- `diagnose_leaf` accepts a 1-based index for images attached to the current user message only. The model never receives a filesystem path or arbitrary document ID.
 
-**Not yet wired end-to-end:** `ConversationService.send_message` does not yet validate/link the image attachment IDs or pass attached image refs into `FarmerAgentContext`. It does not persist `ImageDiagnosis` rows or include diagnosis/attachment data in message responses. The frontend has no image picker/preview, attachment send, live diagnosis status, or diagnosis result card. The vision container has not been built and no model weights have been downloaded or tested. Avoid starting with a full-repository download.
+The mobile-first chat supports photo preview/removal, streamed screening progress, diagnosis cards, and historical attachments/results. The vision service is built and healthy. A Tomato sample smoke test succeeded after fetching only the two detectors and Tomato classifier; do not download the full model repository.
 
-## Next implementation steps
+## Live voice — implemented
 
-1. Re-open and clean the current in-progress files before extending them. Confirm `compose.yaml` has exactly one `vision` service and one `vision_model_cache`; `backend/app/models/documents.py` has one `asset_type` column and one each of its constraints/indexes; `backend/app/schemas/conversations.py` has one `attachment_ids` field. These files had duplicate lines during the interrupted edit and were being cleaned up.
-2. Finish chat attachment handling: validate up to three image IDs against the current authenticated user, tenant, and conversation; insert `MessageAttachment` records; pass only those image refs to the agent; persist structured predictions in `image_diagnoses`; return attachments/diagnoses in chat history.
-3. Finish `diagnose_leaf`: it accepts a 1-based index into the current message’s attached photos only, reads the private image through `DocumentStorage`, calls `VisionServiceClient`, emits progress/results, and returns the crop plus top-three condition candidates. It must not accept arbitrary file paths or arbitrary IDs.
-4. Audit `vision_service/model_runtime.py` against the HF configs. Verify class labels/model-folder mapping (including `Castard_apple` -> `Custard_apple`, `pomegranate` -> `pomrgranet`), `config.kind == "disease"`, exact preprocessing, detector thresholds, unsupported crops, integrity hashes, and CPU model caching. Do not assume every detector label has a disease classifier.
-5. Finish the mobile chat UI: select/preview/remove JPEG/PNG/WebP photo(s), send attachment IDs with chat text, show “identifying crop” progress, and display crop/condition/confidence/abstention results. No crop/field entry form.
-6. Add tests for image type/size validation, ownership/tenant/conversation isolation, detector routing/thresholds, unsupported labels, model service failure, diagnosis persistence, and deletion. Mock inference in CI.
-7. Validate startup: `docker compose config --quiet`, `python -m compileall`, `alembic upgrade head`, `alembic check`, full `pytest`, frontend build. Then optionally build the vision service and perform one real smoke test on a supported crop. First inference fetches only two detectors and one crop classifier (about 300 MB total, then about 100 MB for each additional crop); model cache persists in the Docker volume.
-8. Update README with the vision startup/test commands and remove the weather wording from the agent scope. Note OCR limitation and that model thresholds need local validation.
+- The chat **Talk** action uses browser WebRTC with the GPT-Live model configured by `OPENAI_LIVE_MODEL` (default `gpt-live-1.2`). FastAPI creates sessions with the existing server-side `OPENAI_API_KEY`; no OpenAI key is sent to the browser.
+- A Live sideband channel handles the `ask_farmer_assistant` function. Each call revalidates the user's auth session and conversation, then passes the transcript through the existing FarmerAgent and tenant-scoped services. Voice user messages are persisted as text with `input_type='voice'`; this application does not store microphone audio.
+- Active sideband connections are held in API-process memory. Local development uses one FastAPI worker. For multi-worker deployment, add session affinity or move active session ownership to a shared control service before scaling.
+- Phone microphone access requires HTTPS; localhost works for desktop browser development. The OpenAI project must have access to the configured Live model.
+
+## Validation status
+
+- After the voice work, `docker compose config --quiet`, `alembic check`, Python compile, full `pytest` (40 passed), and frontend `npm run build` passed. The Live session/tool flow is covered with mocked tests; a real provider session still needs an enabled Live model and a user microphone/browser test.
+- The sideband reader uses the SDK's reconnecting async iterator with an extended WebSocket ping timeout. Recoverable 1011 keepalive disconnects retry automatically before the session reports a terminal failure.
+- Keep weather out of assistant tools and scope. Preserve the OCR-needed status for scanned documents.
 
 ## Local commands
 
@@ -57,7 +60,7 @@ python -m alembic -c backend\alembic.ini upgrade head
 uvicorn app.main:app --reload --app-dir backend
 ```
 
-For vision testing once the implementation is complete:
+To start local leaf-photo screening:
 
 ```powershell
 docker compose --profile vision up -d --build vision

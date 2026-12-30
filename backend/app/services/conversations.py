@@ -3,6 +3,7 @@ import re
 import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from typing import Literal
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -264,6 +265,7 @@ async def send_message(
     conversation_id: uuid.UUID,
     payload: ChatMessageRequest,
     progress_sink: ProgressSink | None = None,
+    input_type: Literal["text", "voice"] = "text",
 ) -> ChatTurnResult:
     try:
         ensure_agent_configured()
@@ -297,7 +299,7 @@ async def send_message(
         conversation_id=conversation.id,
         role="user",
         content=content,
-        input_type="text",
+        input_type=input_type,
     )
     session.add(user_message)
     if not conversation.title:

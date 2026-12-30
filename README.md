@@ -2,11 +2,11 @@
 
 A mobile-first farming assistant with a React + TypeScript PWA frontend and a FastAPI backend.
 
-For the current in-progress vision integration, start with [`DEVELOPMENT_HANDOFF.md`](DEVELOPMENT_HANDOFF.md); it records the approved design, current migration, and exact remaining work without exposing `.env` secrets.
+For the approved product decisions, current database revision, and local setup details, see [`DEVELOPMENT_HANDOFF.md`](DEVELOPMENT_HANDOFF.md).
 
 ## Current scope
 
-The tenant-aware PostgreSQL schema, Alembic migrations, email/password authentication, mobile-first chat, conversation search, bounded file-based memory, Tavily web search/extraction, and document RAG are in place. Live voice remains future work.
+The tenant-aware PostgreSQL schema, Alembic migrations, email/password authentication, mobile-first chat, conversation search, bounded file-based memory, Tavily web search/extraction, document RAG, leaf-photo screening, and live voice chat are in place.
 
 ## Planned architecture
 
@@ -76,6 +76,14 @@ pytest
 
 To exercise real inference, start the service as above and send a supported-crop leaf photo through chat. The model cache volume retains downloaded model files between restarts. To stop only the optional service while retaining its cache, run `docker compose --profile vision stop vision`.
 
+### Live voice chat
+
+The **Talk** button starts a GPT-Live WebRTC session from the active conversation. The browser sends microphone audio directly over WebRTC; FastAPI creates the session with the server-side `OPENAI_API_KEY` and attaches a private sideband tool channel. Farming questions are delegated to the existing Farmer Assistant workflow, so document search, conversation history, memory, and tenant authorization remain backend-controlled. Voice turns routed to the assistant are saved as text messages with `input_type=voice`; this app does not store raw microphone audio.
+
+Voice uses the `OPENAI_LIVE_MODEL` setting (default `gpt-live-1.2`) and the configured `OPENAI_CHAT_MODEL` for delegated farming work. The OpenAI project must have access to the selected Live model. Voice sessions are owned by the authenticated user and current conversation. Use one FastAPI worker for local development because the sideband connection is held by the worker that created it.
+
+In a desktop browser on `localhost`, microphone permission works on the local HTTP origin. Accessing the frontend from a phone over the network requires HTTPS for microphone access. Start FastAPI and Vite as described above, open a conversation, select **Talk**, grant microphone permission, and use **End voice chat** to close the session. The chat panel shows live status and captions; the model's backend answers are saved in chat history.
+
 Authentication endpoints are `POST /api/v1/auth/register`, `POST /api/v1/auth/login`, `POST /api/v1/auth/refresh`, `POST /api/v1/auth/logout`, and `GET /api/v1/auth/me`. Chat endpoints are `POST/GET /api/v1/conversations`, `GET /api/v1/conversations/{id}/messages`, and `POST /api/v1/conversations/{id}/messages` (or `/messages/stream` for live research activity). Document endpoints are `POST/GET /api/v1/documents`, `GET/DELETE /api/v1/documents/{id}`, `GET /api/v1/documents/{id}/file`, and `POST /api/v1/documents/{id}/retry`. `GET /api/v1/memory` shows the current files; `DELETE /api/v1/memory/user` and `/memory/memory` clear one. The browser refresh token is an HttpOnly cookie; the short-lived access token is held in frontend memory. Set `OPENAI_API_KEY` to enable chat/embeddings, `TAVILY_API_KEY` to enable web research, and a unique `JWT_SECRET_KEY` before deployment. Web research uses separate provider adapters, limits a reply to three searches, five extracted pages, and 18,000 characters, and saves citations with assistant messages. The memory reviewer is best-effort and does not delay the chat reply.
 
 To enable web research, create a Tavily API key at [app.tavily.com](https://app.tavily.com), add `TAVILY_API_KEY=your-key` to the ignored local `.env`, and restart FastAPI. Optionally set `TAVILY_SEARCH_COUNTRY` for result ranking. The model sees search candidates first; extracted page text is returned only for selected, validated public HTTPS URLs. Search snippets alone are not treated as evidence for a sourced answer.
@@ -92,7 +100,7 @@ npm install
 npm run dev
 ```
 
-Use the Vite network URL to open the development frontend from another device on the same network. Vite proxies `/api` to FastAPI so the refresh cookie remains same-origin in the browser. For phone testing, add the exact Vite network origin (for example, `http://192.168.1.20:5173`) to `FRONTEND_ORIGINS` in `.env`, and restart the API. Microphone access on a phone generally requires HTTPS; we will configure a secure test route when implementing voice.
+Use the Vite network URL to open the development frontend from another device on the same network. Vite proxies `/api` to FastAPI so the refresh cookie remains same-origin in the browser. For phone testing, add the exact frontend origin to `FRONTEND_ORIGINS` in `.env` and restart the API. Phone microphone access requires HTTPS; localhost is permitted for desktop development.
 
 ## Configuration
 

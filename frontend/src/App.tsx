@@ -13,12 +13,14 @@ import {
   WebSearchCandidate,
   clearMemoryFile,
   createConversation,
+  createVoiceSession,
   deleteDocument,
   downloadDocumentFile,
   getDocuments,
   getConversationMessages,
   getConversations,
   getMemoryFiles,
+  endVoiceSession,
   login,
   logout,
   refreshSession,
@@ -101,6 +103,8 @@ const copy = {
     documentEmpty: "No relevant passages found in your documents.",
     attachPhoto: "Add leaf photo",
     attachDocument: "Add document",
+    photoButton: "Photo",
+    documentButton: "Docs",
     uploadingPhoto: "Uploading photo…",
     removePhoto: "Remove photo",
     photoLimit: "Attach up to three JPEG, PNG, or WebP photos (10 MB each).",
@@ -113,6 +117,23 @@ const copy = {
     screeningStatus: "Screening status",
     modelDetails: "Model details",
     diagnosisUncertain: "Treat this as a screening estimate, not a confirmed diagnosis.",
+    talk: "Talk",
+    voiceConnecting: "Connecting securely…",
+    voiceListening: "Listening",
+    voiceThinking: "Checking with your farming assistant…",
+    voiceSpeaking: "Speaking",
+    voiceClosing: "Ending voice session…",
+    voiceError: "Voice chat could not start. Check your microphone and connection, then try again.",
+    voicePermission: "Allow microphone access to start voice chat.",
+    voiceSecureContext: "Microphone access needs HTTPS or localhost. Open the app securely and try again.",
+    muteMicrophone: "Mute microphone",
+    unmuteMicrophone: "Unmute microphone",
+    endVoice: "End voice chat",
+    caller: "You",
+    assistant: "Assistant",
+    retryVoice: "Try again",
+    closeVoice: "Close",
+    voicePrivacy: "Questions sent to the assistant are saved as chat text. This app does not store raw microphone audio.",
   },
   ur: {
     eyebrow: "آپ کا زرعی معاون",
@@ -185,6 +206,8 @@ const copy = {
     documentEmpty: "دستاویزات میں متعلقہ متن نہیں ملا۔",
     attachPhoto: "پتے کی تصویر شامل کریں",
     attachDocument: "دستاویز شامل کریں",
+    photoButton: "تصویر",
+    documentButton: "دستاویز",
     uploadingPhoto: "تصویر اپ لوڈ ہو رہی ہے…",
     removePhoto: "تصویر ہٹائیں",
     photoLimit: "تین JPEG، PNG یا WebP تصاویر شامل کریں (ہر ایک زیادہ سے زیادہ 10 MB)۔",
@@ -197,6 +220,23 @@ const copy = {
     screeningStatus: "جانچ کی کیفیت",
     modelDetails: "ماڈل کی تفصیل",
     diagnosisUncertain: "اسے ابتدائی جانچ سمجھیں، تصدیق شدہ تشخیص نہیں۔",
+    talk: "بات کریں",
+    voiceConnecting: "محفوظ رابطہ قائم ہو رہا ہے…",
+    voiceListening: "سن رہا ہوں",
+    voiceThinking: "آپ کے زرعی معاون سے پوچھ رہا ہوں…",
+    voiceSpeaking: "جواب دے رہا ہوں",
+    voiceClosing: "آواز کی گفتگو ختم ہو رہی ہے…",
+    voiceError: "آواز کی گفتگو شروع نہیں ہو سکی۔ مائیکروفون اور رابطہ چیک کر کے دوبارہ کوشش کریں۔",
+    voicePermission: "آواز کی گفتگو کے لیے مائیکروفون کی اجازت دیں۔",
+    voiceSecureContext: "مائیکروفون کے لیے HTTPS یا localhost ضروری ہے۔ محفوظ پتے سے ایپ کھول کر دوبارہ کوشش کریں۔",
+    muteMicrophone: "مائیکروفون بند کریں",
+    unmuteMicrophone: "مائیکروفون چلائیں",
+    endVoice: "آواز کی گفتگو ختم کریں",
+    caller: "آپ",
+    assistant: "معاون",
+    retryVoice: "دوبارہ کوشش کریں",
+    closeVoice: "بند کریں",
+    voicePrivacy: "معاون کو بھیجے گئے سوالات گفتگو کے متن کے طور پر محفوظ ہوتے ہیں۔ ایپ مائیکروفون کی اصل آڈیو محفوظ نہیں کرتی۔",
   },
 } satisfies Record<Language, Record<string, string>>;
 
@@ -386,6 +426,12 @@ function ChatWorkspace({
   const [documents, setDocuments] = useState<FarmerDocument[]>([]);
   const [draft, setDraft] = useState("");
   const [pendingImages, setPendingImages] = useState<PendingImage[]>([]);
+  const [voiceState, setVoiceState] = useState<VoiceCallState>("idle");
+  const [voicePanelOpen, setVoicePanelOpen] = useState(false);
+  const [voiceMuted, setVoiceMuted] = useState(false);
+  const [voiceLevel, setVoiceLevel] = useState(0);
+  const [voiceError, setVoiceError] = useState("");
+  const [voiceCaptions, setVoiceCaptions] = useState<{ user: string; assistant: string }>({ user: "", assistant: "" });
   const [loading, setLoading] = useState(true);
   const [sending, setSending] = useState(false);
   const [error, setError] = useState("");
@@ -398,6 +444,8 @@ function ChatWorkspace({
   const messageEnd = useRef<HTMLDivElement>(null);
   const documentInput = useRef<HTMLInputElement>(null);
   const imageInput = useRef<HTMLInputElement>(null);
+  const voiceConnection = useRef<VoiceConnection | null>(null);
+  const voiceAttempt = useRef(0);
 
   useEffect(() => {
     let active = true;
@@ -453,6 +501,17 @@ function ChatWorkspace({
   useEffect(() => {
     messageEnd.current?.scrollIntoView({ behavior: "smooth", block: "end" });
   }, [messages, sending]);
+
+  useEffect(() => () => {
+    voiceAttempt.current += 1;
+    const connection = voiceConnection.current;
+    if (!connection) return;
+    connection.cancelled = true;
+    if (connection.sessionId && activeId) {
+      void endVoiceSession(activeId, connection.sessionId).catch(() => undefined);
+    }
+    releaseVoiceConnection(connection);
+  }, [activeId]);
 
   async function startNewConversation() {
     setError("");
@@ -551,6 +610,229 @@ function ChatWorkspace({
     setPendingImages([]);
     images.forEach((image) => URL.revokeObjectURL(image.previewUrl));
     await Promise.all(images.map((image) => deleteDocument(image.id).catch(() => undefined)));
+  }
+
+  function releaseVoiceConnection(connection: VoiceConnection) {
+    if (voiceConnection.current === connection) voiceConnection.current = null;
+    if (connection.animationFrame) cancelAnimationFrame(connection.animationFrame);
+    connection.microphone.getTracks().forEach((track) => track.stop());
+    connection.peer.close();
+    connection.remoteAudio.pause();
+    connection.remoteAudio.srcObject = null;
+    if (connection.audioContext && connection.audioContext.state !== "closed") {
+      void connection.audioContext.close().catch(() => undefined);
+    }
+    setVoiceLevel(0);
+  }
+
+  async function startVoiceSession() {
+    if (!activeId || voiceConnection.current) return;
+    const attempt = ++voiceAttempt.current;
+    setVoicePanelOpen(true);
+    setVoiceState("connecting");
+    setVoiceError("");
+    setVoiceMuted(false);
+    setVoiceCaptions({ user: "", assistant: "" });
+
+    if (!navigator.mediaDevices?.getUserMedia) {
+      setVoiceError(text.voiceSecureContext);
+      setVoiceState("error");
+      return;
+    }
+
+    let connection: VoiceConnection | null = null;
+    let pendingMicrophone: MediaStream | null = null;
+    try {
+      const microphone = await navigator.mediaDevices.getUserMedia({ audio: true });
+      pendingMicrophone = microphone;
+      if (attempt !== voiceAttempt.current) {
+        microphone.getTracks().forEach((track) => track.stop());
+        return;
+      }
+      const peer = new RTCPeerConnection();
+      const events = peer.createDataChannel("oai-events");
+      const remoteAudio = new Audio();
+      remoteAudio.autoplay = true;
+      connection = {
+        peer,
+        events,
+        microphone,
+        remoteAudio,
+        sessionId: null,
+        audioContext: null,
+        animationFrame: 0,
+        cancelled: false,
+      };
+      pendingMicrophone = null;
+      voiceConnection.current = connection;
+      microphone.getAudioTracks().forEach((track) => peer.addTrack(track, microphone));
+      peer.addEventListener("track", (event) => {
+        remoteAudio.srcObject = event.streams[0] || new MediaStream([event.track]);
+        void remoteAudio.play().catch(() => {
+          setVoiceError("Your browser blocked voice playback. Check the tab's audio permission.");
+        });
+      });
+      peer.addEventListener("connectionstatechange", () => {
+        if (peer.connectionState === "connected") {
+          setVoiceState((state) => state === "connecting" ? "listening" : state);
+        }
+        if ((peer.connectionState === "failed" || peer.connectionState === "disconnected") && !connection?.cancelled) {
+          setVoiceError(text.voiceError);
+          setVoiceState("error");
+        }
+      });
+      events.addEventListener("open", () => {
+        setVoiceState((state) => state === "connecting" ? "listening" : state);
+      });
+      events.addEventListener("message", (message) => {
+        let serverEvent: Record<string, unknown>;
+        try {
+          serverEvent = JSON.parse(String(message.data)) as Record<string, unknown>;
+        } catch {
+          return;
+        }
+        const eventType = serverEvent.type;
+        if (eventType === "session.started" || eventType === "session.created") {
+          setVoiceState("listening");
+          return;
+        }
+        if (eventType === "session.delegation.created" || eventType === "input_audio_buffer.speech_stopped") {
+          setVoiceState("thinking");
+          return;
+        }
+        if (eventType === "session.input_transcript.delta" && typeof serverEvent.delta === "string") {
+          setVoiceCaptions((captions) => ({ ...captions, user: captions.user + serverEvent.delta }));
+          return;
+        }
+        if (eventType === "session.input_transcript.done") {
+          if (typeof serverEvent.transcript === "string") {
+            setVoiceCaptions((captions) => ({ ...captions, user: serverEvent.transcript as string }));
+          }
+          setVoiceState("thinking");
+          return;
+        }
+        if (eventType === "session.output_transcript.delta" && typeof serverEvent.delta === "string") {
+          setVoiceState("speaking");
+          setVoiceCaptions((captions) => ({ ...captions, assistant: captions.assistant + serverEvent.delta }));
+          return;
+        }
+        if (eventType === "session.output_transcript.done") {
+          if (typeof serverEvent.transcript === "string") {
+            setVoiceCaptions((captions) => ({ ...captions, assistant: serverEvent.transcript as string }));
+          }
+          setVoiceState("listening");
+          return;
+        }
+        const nestedEvent = serverEvent.event as Record<string, unknown> | undefined;
+        if (eventType === "error" || eventType === "session.error" || nestedEvent?.type === "error") {
+          const details = (serverEvent.error || nestedEvent?.error) as { message?: string } | undefined;
+          setVoiceError(details?.message || text.voiceError);
+          setVoiceState("error");
+          return;
+        }
+        if (eventType === "session.closed") {
+          releaseVoiceConnection(connection!);
+          setVoiceState("idle");
+          setVoicePanelOpen(false);
+          if (activeId) {
+            void getConversationMessages(activeId).then(setMessages).catch(() => undefined);
+            void getConversations().then(setConversations).catch(() => undefined);
+          }
+        }
+      });
+
+      const audioContext = new AudioContext();
+      connection.audioContext = audioContext;
+      await audioContext.resume();
+      const analyser = audioContext.createAnalyser();
+      analyser.fftSize = 256;
+      audioContext.createMediaStreamSource(microphone).connect(analyser);
+      const samples = new Uint8Array(analyser.fftSize);
+      let lastPaint = 0;
+      const animateLevel = (now: number) => {
+        if (connection?.cancelled) return;
+        analyser.getByteTimeDomainData(samples);
+        let sum = 0;
+        for (const sample of samples) {
+          const centered = (sample - 128) / 128;
+          sum += centered * centered;
+        }
+        if (now - lastPaint > 45) {
+          setVoiceLevel(Math.min(1, Math.sqrt(sum / samples.length) * 3.8));
+          lastPaint = now;
+        }
+        connection!.animationFrame = requestAnimationFrame(animateLevel);
+      };
+      connection.animationFrame = requestAnimationFrame(animateLevel);
+
+      const offer = await peer.createOffer();
+      await peer.setLocalDescription(offer);
+      await waitForIceGathering(peer);
+      const sdp = peer.localDescription?.sdp;
+      if (!sdp) throw new Error("The browser did not create a WebRTC offer.");
+      const answer = await createVoiceSession(activeId, sdp);
+      connection.sessionId = answer.session_id;
+      if (connection.cancelled) {
+        await endVoiceSession(activeId, answer.session_id).catch(() => undefined);
+        return;
+      }
+      await peer.setRemoteDescription({ type: "answer", sdp: answer.sdp });
+    } catch (cause) {
+      if (attempt !== voiceAttempt.current) return;
+      if (connection) {
+        connection.cancelled = true;
+        if (connection.sessionId && activeId) {
+          await endVoiceSession(activeId, connection.sessionId).catch(() => undefined);
+        }
+        releaseVoiceConnection(connection);
+      } else {
+        pendingMicrophone?.getTracks().forEach((track) => track.stop());
+      }
+      const message = cause instanceof Error ? cause.message : text.voiceError;
+      const microphoneDenied = cause instanceof DOMException && cause.name === "NotAllowedError";
+      setVoiceError(microphoneDenied ? text.voicePermission : message || text.voiceError);
+      setVoiceState("error");
+    }
+  }
+
+  async function stopVoiceSession() {
+    voiceAttempt.current += 1;
+    const connection = voiceConnection.current;
+    if (!connection) {
+      setVoicePanelOpen(false);
+      setVoiceState("idle");
+      return;
+    }
+    setVoiceState("closing");
+    connection.cancelled = true;
+    if (connection.sessionId && activeId) {
+      try {
+        await endVoiceSession(activeId, connection.sessionId);
+      } catch {
+        if (connection.events.readyState === "open") {
+          connection.events.send(JSON.stringify({ type: "session.close", event_id: crypto.randomUUID() }));
+        }
+      }
+    }
+    releaseVoiceConnection(connection);
+    setVoiceState("idle");
+    setVoicePanelOpen(false);
+    if (activeId) {
+      const [history, latestConversations] = await Promise.all([
+        getConversationMessages(activeId).catch(() => null),
+        getConversations().catch(() => null),
+      ]);
+      if (history) setMessages(history);
+      if (latestConversations) setConversations(latestConversations);
+    }
+  }
+
+  function toggleVoiceMute() {
+    const connection = voiceConnection.current;
+    if (!connection) return;
+    const nextMuted = !voiceMuted;
+    connection.microphone.getAudioTracks().forEach((track) => { track.enabled = !nextMuted; });
+    setVoiceMuted(nextMuted);
   }
 
   async function showMemory() {
@@ -659,7 +941,7 @@ function ChatWorkspace({
 
       <div className="chat-layout">
         <aside className="chat-sidebar">
-          <button className="new-chat-button" type="button" onClick={startNewConversation} disabled={sending || uploadingPhotos}>＋ {text.newChat}</button>
+          <button className="new-chat-button" type="button" onClick={startNewConversation} disabled={sending || uploadingPhotos || voiceState !== "idle"}>＋ {text.newChat}</button>
           <div className="sidebar-tabs">
             <button className={tab === "chat" ? "selected" : ""} type="button" onClick={() => setTab("chat")}>{text.chat}</button>
             <button className={tab === "memory" ? "selected" : ""} type="button" onClick={showMemory}>{text.memory}</button>
@@ -673,7 +955,7 @@ function ChatWorkspace({
                 className={`conversation-item ${activeId === conversation.id && tab === "chat" ? "active" : ""}`}
                 type="button"
                 onClick={() => { void discardPendingImages(); setActiveId(conversation.id); setTab("chat"); }}
-                disabled={sending || uploadingPhotos}
+                disabled={sending || uploadingPhotos || voiceState !== "idle"}
               >
                 <span aria-hidden="true">◌</span>
                 <span>{conversation.title || text.newChat}</span>
@@ -702,6 +984,17 @@ function ChatWorkspace({
           {uploadNotice && <p className="success-banner chat-error">{uploadNotice}</p>}
           {tab === "chat" ? (
             <section className="chat-conversation" aria-label={text.chat}>
+              <div className="chat-top-actions">
+                <button
+                  className="voice-start-button"
+                  type="button"
+                  onClick={() => void startVoiceSession()}
+                  disabled={!activeId || voiceState !== "idle" || sending || uploadingPhotos}
+                  aria-label={text.talk}
+                >
+                  <span aria-hidden="true">🎙</span> {text.talk}
+                </button>
+              </div>
               <div className="chat-messages" aria-live="polite">
                 {messages.length === 0 && !loading && (
                   <div className="chat-welcome">
@@ -722,10 +1015,10 @@ function ChatWorkspace({
               </div>
               <form className="chat-composer" onSubmit={submitMessage}>
                 <button className="attach-button" type="button" onClick={() => imageInput.current?.click()} disabled={uploadingPhotos || sending || !activeId} aria-label={text.attachPhoto} title={text.attachPhoto}>
-                  {uploadingPhotos ? "…" : "▧"}
+                  {uploadingPhotos ? "…" : <><span aria-hidden="true">▧</span><span className="attach-label">{text.photoButton}</span></>}
                 </button>
                 <button className="attach-button document-attach-button" type="button" onClick={() => documentInput.current?.click()} disabled={uploading || sending} aria-label={text.attachDocument} title={text.attachDocument}>
-                  {uploading ? "…" : "＋"}
+                  {uploading ? "…" : <><span aria-hidden="true">＋</span><span className="attach-label">{text.documentButton}</span></>}
                 </button>
                 <textarea
                   value={draft}
@@ -767,6 +1060,20 @@ function ChatWorkspace({
               />
             )
           )}
+          {voicePanelOpen && (
+            <VoiceCallPanel
+              state={voiceState}
+              muted={voiceMuted}
+              level={voiceLevel}
+              captions={voiceCaptions}
+              error={voiceError}
+              text={text}
+              onMute={toggleVoiceMute}
+              onEnd={() => void stopVoiceSession()}
+              onRetry={() => void startVoiceSession()}
+              onClose={() => void stopVoiceSession()}
+            />
+          )}
         </main>
       </div>
     </div>
@@ -774,6 +1081,105 @@ function ChatWorkspace({
 }
 
 type PendingImage = ImageAttachment & { previewUrl: string };
+type VoiceCallState = "idle" | "connecting" | "listening" | "thinking" | "speaking" | "closing" | "error";
+
+interface VoiceConnection {
+  peer: RTCPeerConnection;
+  events: RTCDataChannel;
+  microphone: MediaStream;
+  remoteAudio: HTMLAudioElement;
+  sessionId: string | null;
+  audioContext: AudioContext | null;
+  animationFrame: number;
+  cancelled: boolean;
+}
+
+function waitForIceGathering(peer: RTCPeerConnection, timeoutMs = 10_000): Promise<void> {
+  if (peer.iceGatheringState === "complete") return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    const timeout = window.setTimeout(() => {
+      peer.removeEventListener("icegatheringstatechange", onStateChange);
+      reject(new Error("Secure voice connection setup timed out. Please try again."));
+    }, timeoutMs);
+    function onStateChange() {
+      if (peer.iceGatheringState !== "complete") return;
+      window.clearTimeout(timeout);
+      peer.removeEventListener("icegatheringstatechange", onStateChange);
+      resolve();
+    }
+    peer.addEventListener("icegatheringstatechange", onStateChange);
+    onStateChange();
+  });
+}
+
+function VoiceCallPanel({
+  state,
+  muted,
+  level,
+  captions,
+  error,
+  text,
+  onMute,
+  onEnd,
+  onRetry,
+  onClose,
+}: {
+  state: VoiceCallState;
+  muted: boolean;
+  level: number;
+  captions: { user: string; assistant: string };
+  error: string;
+  text: (typeof copy)[Language];
+  onMute: () => void;
+  onEnd: () => void;
+  onRetry: () => void;
+  onClose: () => void;
+}) {
+  const status = state === "connecting" ? text.voiceConnecting
+    : state === "thinking" ? text.voiceThinking
+      : state === "speaking" ? text.voiceSpeaking
+        : state === "closing" ? text.voiceClosing
+          : state === "error" ? error || text.voiceError
+            : text.voiceListening;
+  const barStrength = [0.25, 0.55, 0.85, 1, 0.72, 0.46, 0.27];
+  return (
+    <div className="voice-overlay">
+      <section className="voice-call-panel" role="dialog" aria-modal="true" aria-label={text.talk}>
+        <button className="voice-close-button" type="button" onClick={onClose} aria-label={text.closeVoice}>×</button>
+        <span className={`voice-orb voice-orb-${state}`} aria-hidden="true">✳</span>
+        <p className="eyebrow">{text.eyebrow}</p>
+        <h2>{text.talk}</h2>
+        <p className={`voice-status voice-status-${state}`} role="status">{status}</p>
+        <div className={`voice-waveform ${state === "speaking" ? "is-speaking" : ""}`} aria-label={text.talk}>
+          {barStrength.map((strength, index) => (
+            <i key={index} style={{ height: `${7 + level * strength * 38}px` }} />
+          ))}
+        </div>
+        <div className="voice-captions" aria-live="polite">
+          {captions.user && <p><strong>{text.caller}:</strong> {captions.user}</p>}
+          {captions.assistant && <p><strong>{text.assistant}:</strong> {captions.assistant}</p>}
+          {!captions.user && !captions.assistant && <p>{text.voiceListening}</p>}
+        </div>
+        <div className="voice-controls">
+          {state === "error" ? (
+            <>
+              <button className="voice-secondary-button" type="button" onClick={onRetry}>{text.retryVoice}</button>
+              <button className="voice-end-button" type="button" onClick={onClose}>{text.closeVoice}</button>
+            </>
+          ) : (
+            <>
+              <button className="voice-secondary-button" type="button" onClick={onMute} disabled={state === "connecting" || state === "closing"}>
+                {muted ? text.unmuteMicrophone : text.muteMicrophone}
+              </button>
+              <button className="voice-end-button" type="button" onClick={onEnd}>{text.endVoice}</button>
+            </>
+          )}
+        </div>
+        <p className="voice-privacy-note">{text.voicePrivacy}</p>
+      </section>
+    </div>
+  );
+}
 
 type ResearchActivity =
   | { kind: "search"; query: string }

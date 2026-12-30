@@ -124,6 +124,11 @@ export interface ChatTurn {
   memory_review_scheduled: boolean;
 }
 
+export interface VoiceSession {
+  session_id: string;
+  sdp: string;
+}
+
 export interface MemoryFile {
   target: "user" | "memory";
   content: string;
@@ -273,6 +278,20 @@ export function createConversation(title?: string): Promise<Conversation> {
 
 export function getConversationMessages(conversationId: string): Promise<ChatMessage[]> {
   return apiRequest<ChatMessage[]>(`/api/v1/conversations/${conversationId}/messages`);
+}
+
+export function createVoiceSession(conversationId: string, sdp: string): Promise<VoiceSession> {
+  return apiRequest<VoiceSession>(`/api/v1/conversations/${conversationId}/voice/session`, {
+    method: "POST",
+    body: JSON.stringify({ sdp }),
+  });
+}
+
+export function endVoiceSession(conversationId: string, sessionId: string): Promise<void> {
+  return apiRequest<void>(
+    `/api/v1/conversations/${conversationId}/voice/session/${encodeURIComponent(sessionId)}`,
+    { method: "DELETE" },
+  );
 }
 
 export async function sendConversationMessage(
